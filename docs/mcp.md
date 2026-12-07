@@ -4,7 +4,7 @@
 
 1. 在 xsync 打开 **帮助 → Agent / MCP**，点击 **启动服务**。
 2. 点击 **复制客户端配置**。把其中 `xsync` 的 `command`（已安装的 EXE 的绝对路径）和 `args`（`["--mcp"]`）给 Agent 或填进其 MCP 客户端。选择 **stdio** 传输方式。复制的是通用 JSON 示例，配置文件的具体结构由客户端决定。
-3. 保持 xsync 打开。让 Agent 先调用 `list_sessions`。传输前可在桌面确认窗口核对来源和目标。完成或失败时查看传输队列及桌面提示。
+3. 保持 xsync 打开。让 Agent 先调用 `list_sessions`。提交传输后，Windows 会提示等待确认。点击通知可打开确认框，或点击闪烁的任务栏图标，再核对来源和目标。完成或失败时查看传输队列及桌面提示。
 
 桌面和运行 MCP 客户端的进程必须在同一台 Windows 电脑、同一个系统用户下运行。服务默认关闭。停止服务会中断等待确认的请求，已加入队列的传输会继续。
 
@@ -31,4 +31,4 @@ Example upload call, after obtaining the session ID:
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"submit_transfer","arguments":{"sessionId":"<registered-session-id>","direction":"upload","sourceKind":"directory","localPath":"D:\\Images\\Samples","remotePath":"/data/images"}}}
 ```
 
-A submitted transfer needs confirmation in the desktop, where existing destination files may be replaced. Poll every few seconds until the state is `completed`, `failed`, or `canceled`. IDs refer to MCP jobs in the current desktop process and expire when the jobs leave the queue. Desktop notifications are separate from tool responses.
+A submitted transfer needs confirmation in the desktop, where existing destination files may be replaced. Poll every few seconds until the state is `completed`, `failed`, or `canceled`. IDs refer to MCP jobs in the current desktop process and expire when the jobs leave the queue. Desktop notifications are separate from tool responses. On Windows, a background approval request can also flash the taskbar. Clicking the notification brings a pending approval to the front.

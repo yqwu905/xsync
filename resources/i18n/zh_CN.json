@@ -354,5 +354,7 @@
   "Could not start MCP": "无法启动 MCP",
   "MCP setup feedback": "MCP 配置反馈",
   "Client configuration copied.": "已复制客户端配置。",
-  "Guide copied.": "已复制接入说明。"
+  "Guide copied.": "已复制接入说明。",
+  "Agent transfer awaiting approval": "Agent 传输等待确认",
+  "Click to review the request in xsync.": "点击在 xsync 中查看并确认请求。"
 }

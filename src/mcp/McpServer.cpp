@@ -18,7 +18,6 @@
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QStatusBar>
-#include <QSystemTrayIcon>
 #include <QTimer>
 #include <QUuid>
 #include <QtConcurrentRun>
@@ -186,6 +185,26 @@ QMainWindow* desktopWindow(QWidget* preferred) {
         if (auto* window = qobject_cast<QMainWindow*>(widget); window && window->isVisible()) return window;
     }
     return nullptr;
+}
+
+void flashApproval(QWidget* window, bool flashing) {
+#ifdef Q_OS_WIN
+    FLASHWINFO flash{sizeof(FLASHWINFO), reinterpret_cast<HWND>(window->winId()),
+                     static_cast<DWORD>(flashing ? FLASHW_TRAY | FLASHW_TIMERNOFG : FLASHW_STOP), 0, 0};
+    FlashWindowEx(&flash);
+#else
+    if (flashing) QApplication::alert(window, 5000);
+#endif
+}
+
+void focusApproval(QMessageBox* prompt) {
+    if (!prompt || !prompt->isVisible()) return;
+    if (auto* owner = prompt->parentWidget(); owner && owner->isMinimized()) {
+        owner->setWindowState(owner->windowState() & ~Qt::WindowMinimized);
+        owner->show();
+    }
+    prompt->raise();
+    prompt->activateWindow();
 }
 
 QString statusName(TransferStatus status) {
@@ -451,8 +470,24 @@ void McpServer::confirmTransfer(QLocalSocket* socket, const QJsonObject& args) {
         else
             reply(socket, error("Transfer declined or approval timed out."));
     });
+    QPointer<QWidget> owner(window);
+    const auto clearAlert = [owner]() {
+        if (!owner) return;
+        flashApproval(owner, false);
+        if (auto* desktop = qobject_cast<QMainWindow*>(owner.data());
+            desktop && desktop->statusBar()->currentMessage() == McpServer::tr("Agent transfer awaiting approval")) {
+            desktop->statusBar()->clearMessage();
+        }
+    };
+    connect(prompt, &QMessageBox::finished, window, clearAlert);
     QTimer::singleShot(approvalTimeoutMs, prompt, &QMessageBox::reject);
     prompt->open();
+
+    const auto title = tr("Agent transfer awaiting approval");
+    window->statusBar()->showMessage(title);
+    if (!prompt->isActiveWindow()) flashApproval(window, true);
+    showNotification(title, tr("Click to review the request in xsync."), QSystemTrayIcon::Information,
+                     [approval = QPointer<QMessageBox>(prompt)]() { focusApproval(approval); });
 }
 
 void McpServer::enqueue(QLocalSocket* socket, TransferTask task, const QString& localPath) {
@@ -482,13 +517,26 @@ void McpServer::enqueue(QLocalSocket* socket, TransferTask task, const QString& 
 void McpServer::notify(const QString& key, bool batch, uint64_t id, const QString& name, bool failed) {
     pendingNotifications_.remove(key);
     const auto title = failed ? tr("Agent transfer failed") : tr("Agent transfer completed");
+    showNotification(title, name, failed ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information,
+                     [this, batch, id]() { showTransfer_(batch, id); });
+    if (auto* window = desktopWindow(dialogParent_); window && !pendingApproval_) {
+        QApplication::alert(window, 5000);
+        window->statusBar()->showMessage(title + QStringLiteral(" - ") + name, 10000);
+    }
+}
+
+void McpServer::showNotification(const QString& title, const QString& text, QSystemTrayIcon::MessageIcon icon,
+                                std::function<void()> onClick) {
     if (auto* tray = findChild<QSystemTrayIcon*>(); tray && tray->isVisible()) {
         QObject::disconnect(tray, &QSystemTrayIcon::messageClicked, this, nullptr);
-        connect(tray, &QSystemTrayIcon::messageClicked, this, [this, batch, id]() { showTransfer_(batch, id); });
-        tray->showMessage(title, name, failed ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information);
+        connect(tray, &QSystemTrayIcon::messageClicked, this, [this, action = std::move(onClick)]() {
+            // Qt reports a tray click without a notification ID. Surface any
+            // unresolved approval before navigating to a finished transfer.
+            if (pendingApproval_ && pendingApproval_->isVisible()) focusApproval(pendingApproval_);
+            else action();
+        });
+        tray->showMessage(title, text, icon);
     }
-    if (auto* window = desktopWindow(dialogParent_))
-        window->statusBar()->showMessage(title + QStringLiteral(" - ") + name, 10000);
 }
 
 }  // namespace xsync

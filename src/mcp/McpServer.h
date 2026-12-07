@@ -5,6 +5,7 @@
 #include <QLockFile>
 #include <QPointer>
 #include <QSet>
+#include <QSystemTrayIcon>
 #include <functional>
 
 class QMessageBox;
@@ -36,6 +37,8 @@ private:
     void confirmTransfer(QLocalSocket* socket, const QJsonObject& args);
     void enqueue(QLocalSocket* socket, TransferTask task, const QString& localPath);
     void notify(const QString& key, bool batch, uint64_t id, const QString& name, bool failed);
+    void showNotification(const QString& title, const QString& text, QSystemTrayIcon::MessageIcon icon,
+                          std::function<void()> onClick);
 
     SessionStore& sessions_;
     TransferManager& transfers_;
