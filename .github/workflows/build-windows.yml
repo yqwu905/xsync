@@ -166,6 +166,33 @@ jobs:
           Write-Host "Standalone smoke test PASSED! Screenshot size: $((Get-Item $smokePng).Length) bytes"
           Remove-Item $smokePng -Force
 
+          # Verify the packaged Windows GUI executable exposes MCP over inherited pipes.
+          $psi.Arguments = "--mcp"
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $mcpProc = [System.Diagnostics.Process]::Start($psi)
+          $mcpOutput = $mcpProc.StandardOutput.ReadToEndAsync()
+          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
+          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"xsync://mcp/guide"}}')
+          $mcpProc.StandardInput.Close()
+          if (-not $mcpProc.WaitForExit(30000)) {
+            $mcpProc.Kill()
+            throw "Packaged xsync MCP pipe test timed out."
+          }
+          if ($mcpProc.ExitCode -ne 0) {
+            throw "Packaged xsync MCP pipe test failed with exit code $($mcpProc.ExitCode)."
+          }
+          $mcpResponses = @($mcpOutput.GetAwaiter().GetResult() -split '\r?\n' |
+            Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($mcpResponses.Count -ne 3 -or $mcpResponses[0].result.serverInfo.name -ne "xsync" -or
+              $mcpResponses[1].result.tools.name -notcontains "submit_transfer" -or
+              $mcpResponses[2].result.contents[0].text -notmatch "Agent integration") {
+            throw "Packaged xsync did not return the expected MCP tools and guide."
+          }
+          Write-Host "Packaged xsync MCP pipe test PASSED."
+
           Compress-Archive -Path dist\xsync\* -DestinationPath dist\xsync-windows-x64-portable.zip -Force
           Get-ChildItem dist\xsync | Format-Table Name, Length
 
@@ -197,6 +224,7 @@ jobs:
             dist/xsync-windows-x64-portable.zip
             dist/xsync-windows-x64-setup.exe
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
 
   build-linux:
     name: Linux x64 CI & Tests

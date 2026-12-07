@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/">
+        <file alias="docs/mcp.md">../docs/mcp.md</file>
         <file>i18n/zh_CN.json</file>
         <file>icons/app.svg</file>
         <file>icons/folder.svg</file>

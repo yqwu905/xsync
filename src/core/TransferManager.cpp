@@ -1,7 +1,6 @@
 #include "core/TransferManager.h"
 
 #include "core/FileSystemBackend.h"
-#include "core/MemoryStats.h"
 #include "core/ProtocolNegotiator.h"
 #include "core/SshClient.h"
 #include "core/TransferWorker.h"
@@ -780,37 +779,36 @@ void TransferManager::retryAllFailed() {
 }
 
 void TransferManager::clearFinished() {
-    bool removedAny = false;
+    QSet<uint64_t> taskIds;
+    QSet<uint64_t> batchIds;
+    for (const auto& batch : batches_) {
+        if (isBatchTerminal(batch)) batchIds.insert(batch.id);
+    }
+    for (const auto& task : tasks_) {
+        if (task.batchId == 0 && isTaskTerminal(task.status)) taskIds.insert(task.id);
+    }
+    removeFinishedEntries(taskIds, batchIds);
+}
 
-    // 1. Remove finished batches along with all their children
-    std::vector<uint64_t> finishedBatchIds;
-    for (const TransferBatch& b : batches_) {
-        if (isBatchTerminal(b)) {
-            finishedBatchIds.push_back(b.id);
+void TransferManager::removeFinishedEntries(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds) {
+    if (taskIds.isEmpty() && batchIds.isEmpty()) return;
+
+    tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const TransferTask& task) {
+        return task.batchId == 0 ? taskIds.contains(task.id) : batchIds.contains(task.batchId);
+    }), tasks_.end());
+    if (tasks_.capacity() > 1024 && tasks_.size() < 128) tasks_.shrink_to_fit();
+
+    if (!batchIds.isEmpty()) {
+        batches_.erase(std::remove_if(batches_.begin(), batches_.end(), [&](const TransferBatch& batch) {
+            return batchIds.contains(batch.id);
+        }), batches_.end());
+        for (uint64_t id : batchIds) {
+            batchPausedByUser_.remove(id);
+            batchHadManualRemoval_.remove(id);
         }
     }
-    for (uint64_t bid : finishedBatchIds) {
-        removeBatch(bid);
-        removedAny = true;
-    }
-
-    // 2. Remove finished standalone tasks
-    for (auto it = tasks_.begin(); it != tasks_.end();) {
-        if (it->batchId == 0 && isTaskTerminal(it->status)) {
-            const uint64_t id = it->id;
-            it = tasks_.erase(it);
-            emit taskRemoved(id);
-            removedAny = true;
-        } else {
-            ++it;
-        }
-    }
-
-    if (tasks_.capacity() > 1024 && tasks_.size() < 128) {
-        tasks_.shrink_to_fit();
-        MemoryStats::trimProcessMemory();
-    }
-    if (removedAny) emit queueStatsChanged();
+    emit finishedEntriesRemoved(taskIds, batchIds);
+    emit queueStatsChanged();
 }
 
 void TransferManager::setPaused(bool paused) {
@@ -897,29 +895,27 @@ void TransferManager::enforceHistoryBound() {
         if (isBatchTerminal(b)) ++finishedBatches;
     }
 
-    while (finishedStandalone + finishedBatches > maxHistory_) {
-        // Evict oldest finished standalone task first, otherwise oldest finished batch
-        auto tIt = std::find_if(tasks_.begin(), tasks_.end(), [](const TransferTask& t) {
-            return t.batchId == 0 && isTaskTerminal(t.status);
-        });
-        if (tIt != tasks_.end()) {
-            const uint64_t id = tIt->id;
-            tasks_.erase(tIt);
-            --finishedStandalone;
-            emit taskRemoved(id);
-            continue;
+    int excess = finishedStandalone + finishedBatches - maxHistory_;
+    if (excess <= 0) return;
+
+    // Evict finished standalone tasks before finished batches, oldest first.
+    QSet<uint64_t> taskIds;
+    QSet<uint64_t> batchIds;
+    for (const auto& task : tasks_) {
+        if (excess == 0) break;
+        if (task.batchId == 0 && isTaskTerminal(task.status)) {
+            taskIds.insert(task.id);
+            --excess;
         }
-        auto bIt = std::find_if(batches_.begin(), batches_.end(), [](const TransferBatch& b) {
-            return isBatchTerminal(b);
-        });
-        if (bIt != batches_.end()) {
-            const uint64_t bid = bIt->id;
-            removeBatch(bid);
-            --finishedBatches;
-            continue;
-        }
-        break;
     }
+    for (const auto& batch : batches_) {
+        if (excess == 0) break;
+        if (isBatchTerminal(batch)) {
+            batchIds.insert(batch.id);
+            --excess;
+        }
+    }
+    removeFinishedEntries(taskIds, batchIds);
 }
 
 void TransferManager::scheduleNext() {

@@ -66,3 +66,9 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 ```bash
 ./scripts/build_linux.sh
 ```
+
+## 本机 MCP（试用）
+
+Windows 上打开 **帮助 → Agent / MCP**，点击 **启动服务**，然后复制客户端配置。Agent 使用该配置启动同一个 xsync 可执行文件，通过标准 MCP stdio 协议发现工具并提交传输。每次提交都需要在 xsync 中确认。
+
+[查看 Windows 接入步骤、客户端配置和 MCP 工具接口](docs/mcp.md)。同一份说明也内置于应用，并通过 MCP 的 `resources/list` 和 `resources/read` 提供。

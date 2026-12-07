@@ -103,6 +103,19 @@ MainWindow::MainWindow(SessionStore* sessionStore,
     updateStatusStats();
 }
 
+void MainWindow::showTransfer(bool batch, uint64_t id) {
+    for (auto* tabs : findChildren<QTabWidget*>()) {
+        if (tabs->indexOf(queueWidget_) < 0) continue;
+        tabs->setCurrentWidget(queueWidget_);
+        break;
+    }
+    queueWidget_->selectTransfer(batch, id);
+    setWindowState(windowState() & ~Qt::WindowMinimized);
+    show();
+    raise();
+    activateWindow();
+}
+
 MainWindow::~MainWindow() = default;
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -311,6 +324,7 @@ void MainWindow::setupMenus() {
                         this, &MainWindow::onTrimMemory);
 
     auto* helpMenu = menuBar()->addMenu(QCoreApplication::translate("xsync", "&Help"));
+    helpMenu->addAction(QCoreApplication::translate("xsync", "Agent / MCP"), this, &MainWindow::mcpSettingsRequested);
     helpMenu->addAction(QCoreApplication::translate("xsync", "About xsync..."), this, &MainWindow::showAboutDialog);
 }
 
@@ -766,7 +780,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.4</h3>"
+            "<h3>xsync 1.0.5</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"

@@ -2,8 +2,13 @@
 #include "core/TransferManager.h"
 #include "core/Types.h"
 #include "ui/FileListModel.h"
+#include "ui/TransferQueueWidget.h"
 
+#include <QDir>
+#include <QFile>
 #include <QPlainTextEdit>
+#include <QTemporaryDir>
+#include <QTreeView>
 #include <QtTest/QtTest>
 
 using namespace xsync;
@@ -77,6 +82,87 @@ private slots:
         QVERIFY2(mgr.tasks().size() <= 50,
                  qPrintable(QStringLiteral("Expected <= 50 bounded history tasks, got %1")
                                 .arg(mgr.tasks().size())));
+    }
+
+    void testClearLargeFinishedBatchPreservesActiveRows() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir root(temp.path());
+        QVERIFY(root.mkdir("large"));
+        QVERIFY(root.mkdir("active"));
+        constexpr int files = 5000;
+        for (int i = 0; i < files; ++i) {
+            QFile file(root.filePath(QStringLiteral("large/file-%1").arg(i)));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        for (const QString& name : {QStringLiteral("first"), QStringLiteral("second")}) {
+            QFile file(root.filePath(QStringLiteral("active/") + name));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+
+        TransferManager manager;
+        manager.setPaused(true);
+        const auto enqueue = [&](const QString& path, bool folder) {
+            TransferTask task;
+            task.sourceEndpoint = EndpointSpec::local();
+            task.destEndpoint = EndpointSpec::local();
+            task.sourcePath = root.filePath(path);
+            task.destDir = root.filePath("destination");
+            task.isDir = folder;
+            return manager.enqueueTask(std::move(task));
+        };
+
+        const auto finishedBatch = enqueue("large", true);
+        const auto finishedFile = enqueue("large/file-0", false);
+        QTRY_COMPARE_WITH_TIMEOUT(manager.tasksInBatch(finishedBatch).size(), size_t(files), 15000);
+        manager.cancelAll();
+        QCOMPARE(manager.findBatch(finishedBatch)->status, TransferStatus::Canceled);
+
+        TransferQueueWidget widget(&manager);
+        auto* model = widget.findChild<TransferQueueModel*>();
+        auto* view = widget.findChild<QTreeView*>();
+        QVERIFY(model && view);
+        const auto activeBatch = enqueue("active", true);
+        const auto queuedFile = enqueue("active/first", false);
+        QTRY_COMPARE_WITH_TIMEOUT(manager.tasksInBatch(activeBatch).size(), size_t(2), 5000);
+        const auto canceledChild = manager.tasksInBatch(activeBatch).front().id;
+        manager.cancelTask(canceledChild);
+        QVERIFY(manager.findBatch(activeBatch)->status == TransferStatus::Queued);
+
+        const QPersistentModelIndex activeRoot(model->index(2, 0));
+        const QPersistentModelIndex activeChild(model->index(0, 0, activeRoot));
+        auto* proxy = qobject_cast<QAbstractProxyModel*>(view->model());
+        QVERIFY(proxy);
+        view->expand(proxy->mapFromSource(model->index(0, 0)));
+        view->expand(proxy->mapFromSource(activeRoot));
+
+        QSignalSpy rows(model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy stats(&manager, &TransferManager::queueStatsChanged);
+        QElapsedTimer timer;
+        timer.start();
+        manager.clearFinished();
+        qInfo("Cleared a finished batch of %d files in %lld ms", files,
+              static_cast<long long>(timer.elapsed()));
+
+        QCOMPARE(stats.count(), 1);
+        QCOMPARE(rows.count(), 1);
+        QVERIFY(!rows.first().first().value<QModelIndex>().isValid());
+        QCOMPARE(rows.first().at(1).toInt(), 0);
+        QCOMPARE(rows.first().at(2).toInt(), 1);
+        QVERIFY(!manager.findBatch(finishedBatch));
+        QVERIFY(!manager.findTask(finishedFile));
+        QVERIFY(manager.findTask(queuedFile));
+        QCOMPARE(manager.findTask(canceledChild)->status, TransferStatus::Canceled);
+        QCOMPARE(manager.tasks().size(), size_t(3));
+        QCOMPARE(model->rowCount(), 2);
+        QVERIFY(activeRoot.isValid() && activeChild.isValid());
+        QCOMPARE(model->idForIndex(activeRoot), activeBatch);
+        QCOMPARE(model->idForIndex(activeChild), canceledChild);
+        QVERIFY(view->isExpanded(proxy->mapFromSource(activeRoot)));
+
+        manager.clearFinished();
+        QCOMPARE(rows.count(), 1);
+        QCOMPARE(stats.count(), 1);
     }
 
     void testBoundedActivityLogWidget() {

@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -85,6 +86,8 @@ signals:
     void taskUpdated(const xsync::TransferTask& task);
     void taskRemoved(uint64_t taskId);
 
+    // Removing a finished batch also removes all of its children.
+    void finishedEntriesRemoved(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds);
     void queueStatsChanged();
     void logMessage(const QString& message);
     void paneRefreshRequested(const QString& paneId);
@@ -123,6 +126,7 @@ private:
     void cleanupFinishedScanners();
     void recomputeBatchStats(uint64_t batchId, bool allowSourceDelete = false);
     void enforceHistoryBound();
+    void removeFinishedEntries(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds);
 
     int indexOfTask(uint64_t taskId) const;
     int indexOfBatch(uint64_t batchId) const;

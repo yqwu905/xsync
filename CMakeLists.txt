@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(xsync VERSION 1.0.4 LANGUAGES C CXX)
+project(xsync VERSION 1.0.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -158,7 +158,13 @@ endif()
 # ---------------------------------------------------------------------------
 # Main Executable
 # ---------------------------------------------------------------------------
-set(XSYNC_MAIN_SOURCES src/main.cpp)
+set(XSYNC_MAIN_SOURCES
+    src/main.cpp
+    src/mcp/McpServer.cpp
+    src/mcp/McpServer.h
+    src/mcp/McpDialog.cpp
+    src/mcp/McpDialog.h
+)
 if(WIN32)
     list(APPEND XSYNC_MAIN_SOURCES resources/app.rc)
 endif()
