@@ -579,7 +579,7 @@ void MainWindow::wirePane(FilePane* pane) {
             auto* window = qobject_cast<MainWindow*>(widget);
             if (!window) continue;
             for (auto* other : window->findChildren<FilePane*>()) {
-                if (pane->endpoint().isSameSession(other->endpoint()) && paths.contains(other->currentPath()))
+                if (pane->endpoint().sharesFileNamespace(other->endpoint()) && paths.contains(other->currentPath()))
                     other->refresh();
             }
         }
@@ -620,7 +620,7 @@ void MainWindow::enqueueEntriesTransfer(const EndpointSpec& srcEp,
 
     const QString dstDir = targetDir.isEmpty() ? destPane->currentPath() : targetDir;
     if (dstDir.isEmpty()) return;
-    if (isCut && srcEp.isSameSession(destPane->endpoint())) {
+    if (isCut && srcEp.sharesFileNamespace(destPane->endpoint())) {
         destPane->moveEntriesHere(entries, dstDir);
         return;
     }
@@ -795,7 +795,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.6</h3>"
+            "<h3>xsync 1.0.7</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"
