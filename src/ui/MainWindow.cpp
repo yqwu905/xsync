@@ -574,6 +574,17 @@ void MainWindow::wirePane(FilePane* pane) {
                 enqueueLocalPathsTransfer(localPaths, dstPane, targetDir);
             });
 
+    connect(pane, &FilePane::directoriesChanged, this, [pane](const QStringList& paths) {
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            auto* window = qobject_cast<MainWindow*>(widget);
+            if (!window) continue;
+            for (auto* other : window->findChildren<FilePane*>()) {
+                if (pane->endpoint().isSameSession(other->endpoint()) && paths.contains(other->currentPath()))
+                    other->refresh();
+            }
+        }
+    });
+
     connect(pane, &FilePane::internalEntriesDroppedToPane, this,
             [this](FilePane* dstPane, const XsyncMimePayload& payload, const QString& targetDir) {
                 enqueueEntriesTransfer(payload.sourceEndpoint, payload.entries, payload.isCut,
@@ -607,11 +618,15 @@ void MainWindow::enqueueEntriesTransfer(const EndpointSpec& srcEp,
         return;
     }
 
-    const auto globalProto = static_cast<ProtocolPreference>(protoPrefCombo_->currentData().toInt());
-    const auto globalR2R = static_cast<RemoteToRemotePolicy>(r2rPolicyCombo_->currentData().toInt());
-
     const QString dstDir = targetDir.isEmpty() ? destPane->currentPath() : targetDir;
     if (dstDir.isEmpty()) return;
+    if (isCut && srcEp.isSameSession(destPane->endpoint())) {
+        destPane->moveEntriesHere(entries, dstDir);
+        return;
+    }
+
+    const auto globalProto = static_cast<ProtocolPreference>(protoPrefCombo_->currentData().toInt());
+    const auto globalR2R = static_cast<RemoteToRemotePolicy>(r2rPolicyCombo_->currentData().toInt());
 
     for (const FileEntry& e : entries) {
         TransferTask task;

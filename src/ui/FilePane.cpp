@@ -35,6 +35,7 @@
 #include <QResizeEvent>
 #include <QRegularExpression>
 #include <QShortcut>
+#include <QSet>
 #include <QStyle>
 #include <QToolButton>
 #include <QUrl>
@@ -50,6 +51,39 @@
 namespace xsync {
 
 namespace {
+
+struct MoveResult {
+    QStringList directories;
+    int failed = 0;
+    QString firstError;
+};
+
+template<class Rename>
+MoveResult moveEntries(const std::vector<FileEntry>& entries, const QString& destination, bool local, Rename rename) {
+    MoveResult result;
+    QSet<QString> changed;
+    for (const auto& entry : entries) {
+        if (entry.isParentLink) continue;
+        const bool validSource = local ? QDir::isAbsolutePath(entry.fullPath)
+                                       : entry.fullPath.startsWith('/') && entry.fullPath == entry.fullPath.trimmed() &&
+                                         !entry.fullPath.contains('\\');
+        const QString source = local ? QDir::cleanPath(entry.fullPath) : normalizeRemotePath(entry.fullPath);
+        const QString name = local ? QFileInfo(source).fileName() : source.section('/', -1);
+        const QString target = local ? QDir(destination).filePath(name) : joinRemotePath(destination, name);
+        if (validSource && source == target) continue;
+        QString error;
+        if (!validSource || name.isEmpty()) {
+            error = QCoreApplication::translate("xsync", "Invalid path for a direct move.");
+        } else if (rename(source, target, error)) {
+            changed.insert(destination);
+            changed.insert(local ? QDir::cleanPath(QFileInfo(source).absolutePath()) : parentRemotePath(source));
+            continue;
+        }
+        if (++result.failed == 1) result.firstError = QStringLiteral("%1: %2").arg(entry.fullPath, error);
+    }
+    result.directories = changed.values();
+    return result;
+}
 
 class ElidedLabel final : public QLabel {
 public:
@@ -769,6 +803,43 @@ void FilePane::copySelection(bool isCut) {
 
 void FilePane::pasteClipboard() {
     tableView_->pasteFromClipboard();
+}
+
+void FilePane::moveEntriesHere(const std::vector<FileEntry>& entries, const QString& targetDir) {
+    if (endpoint_.isLocal()) {
+        auto* watcher = new QFutureWatcher<MoveResult>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher]() {
+            const auto result = watcher->result();
+            watcher->deleteLater();
+            showMoveResult(result.directories, result.failed, result.firstError);
+        });
+        watcher->setFuture(QtConcurrent::run([entries, destination = QDir::cleanPath(targetDir)]() {
+            return moveEntries(entries, destination, true, LocalFileSystem::renamePath);
+        }));
+        return;
+    }
+
+    if (!targetDir.startsWith('/') || targetDir != targetDir.trimmed() || targetDir.contains('\\')) {
+        showMoveResult({}, int(entries.size()), QCoreApplication::translate("xsync", "Invalid path for a direct move."));
+        return;
+    }
+    postRemoteOp([this, entries, destination = normalizeRemotePath(targetDir)](SshClient& client) {
+        const auto result = moveEntries(entries, destination, false,
+            [this, &client](const QString& source, const QString& target, QString& error) {
+                return client.renamePath(source, target, error, &cancelOp_, false);
+            });
+        QMetaObject::invokeMethod(this, [this, result]() {
+            showMoveResult(result.directories, result.failed, result.firstError);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void FilePane::showMoveResult(const QStringList& directories, int failed, const QString& firstError) {
+    if (!directories.isEmpty()) emit directoriesChanged(directories);
+    if (failed > 0) {
+        QMessageBox::warning(this, tr("Move failed"),
+            tr("Could not move %1 item(s).\n%2").arg(failed).arg(firstError));
+    }
 }
 
 void FilePane::onRowDoubleClicked(const QModelIndex& proxyIdx) {

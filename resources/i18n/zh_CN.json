@@ -356,5 +356,8 @@
   "Client configuration copied.": "已复制客户端配置。",
   "Guide copied.": "已复制接入说明。",
   "Agent transfer awaiting approval": "Agent 传输等待确认",
-  "Click to review the request in xsync.": "点击在 xsync 中查看并确认请求。"
+  "Click to review the request in xsync.": "点击在 xsync 中查看并确认请求。",
+  "Move failed": "移动失败",
+  "Could not move %1 item(s).\n%2": "未能移动 %1 项。\n%2",
+  "Invalid path for a direct move.": "该路径不适用于直接移动。"
 }

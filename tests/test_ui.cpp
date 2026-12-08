@@ -1157,6 +1157,54 @@ private slots:
         sshInit_.reset();
     }
 
+    void testCutPasteWithinLocalSessionMovesWithoutQueue() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir root(tmp.path());
+        QVERIFY(root.mkdir("source"));
+        QVERIFY(root.mkdir("target"));
+        const QString source = root.filePath("source");
+        const QString target = root.filePath("target");
+        const auto name = QStringLiteral("move-me.txt");
+        {
+            QFile file(QDir(source).filePath(name));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write("move payload"), qint64(12));
+        }
+
+        SessionStore store(root.filePath("sessions.json"));
+        TransferManager transfers;
+        transfers.setPaused(true);
+        MainWindow window(&store, &transfers, {});
+        auto* srcPane = window.leftTabs()->openLocalTab(source);
+        auto* dstPane = window.rightTabs()->openLocalTab(target);
+        QTRY_COMPARE(srcPane->currentPath(), source);
+        QTRY_COMPARE(dstPane->currentPath(), target);
+        auto* srcView = srcPane->findChild<FileTableView*>();
+        auto* dstView = dstPane->findChild<FileTableView*>();
+        QVERIFY(srcView && dstView);
+        QCOMPARE(srcView->model()->rowCount(), 2);
+        srcView->selectRow(1);
+
+        QSignalSpy moved(dstPane, &FilePane::directoriesChanged);
+        srcPane->copySelection(true);
+        dstPane->pasteClipboard();
+        QTRY_COMPARE(moved.size(), 1);
+        QTRY_COMPARE(srcView->model()->rowCount(), 1);
+        QTRY_COMPARE(dstView->model()->rowCount(), 2);
+        QVERIFY(!QFile::exists(QDir(source).filePath(name)));
+        QFile movedFile(QDir(target).filePath(name));
+        QVERIFY(movedFile.open(QIODevice::ReadOnly));
+        QCOMPARE(movedFile.readAll(), QByteArray("move payload"));
+        QVERIFY(transfers.tasks().empty() && transfers.batches().empty());
+
+        dstView->selectRow(1);
+        dstPane->copySelection(false);
+        srcPane->pasteClipboard();
+        QCOMPARE(transfers.tasks().size(), size_t(1));
+        QVERIFY(!transfers.tasks().front().deleteSourceAfter);
+    }
+
     void testRestoreWorkspaceAndLatestLocalNavigation() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
