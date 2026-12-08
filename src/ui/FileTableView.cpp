@@ -384,13 +384,14 @@ void FileTableView::dropEvent(QDropEvent* event) {
 
     // Internal xsync drop (handles cross-pane & cross-window Local/Remote transfers)
     if (mime->hasFormat(QString::fromLatin1(kXsyncMimeType))) {
-        const auto payload = decodePayload(mime->data(QString::fromLatin1(kXsyncMimeType)));
+        auto payload = decodePayload(mime->data(QString::fromLatin1(kXsyncMimeType)));
         if (payload.has_value()) {
             // Avoid accidental no-op drop onto exact same pane & exact same directory
             if (event->source() == this && targetDir == currentDir_) {
                 event->ignore();
                 return;
             }
+            payload->isCut = payload->sourceEndpoint.sharesFileNamespace(endpoint_);
             emit internalEntriesDropped(*payload, targetDir);
             event->acceptProposedAction();
             return;

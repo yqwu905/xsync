@@ -1157,6 +1157,69 @@ private slots:
         sshInit_.reset();
     }
 
+    void testFileDragChoosesMoveByServerRatherThanProfile() {
+        class DropTarget : public FileTableView {
+        public:
+            using FileTableView::dropEvent;
+        };
+        DropTarget view;
+        auto source = SessionProfile::createNew();
+        source.host = QStringLiteral("files.example.test");
+        source.username = QStringLiteral("alice");
+        auto target = source;
+        target.id = SessionProfile::createNew().id;
+        target.host = QStringLiteral("FILES.example.test");
+        view.setContextInfo(EndpointSpec::remote(target), QStringLiteral("/destination"));
+
+        XsyncMimePayload payload;
+        payload.sourceEndpoint = EndpointSpec::remote(source);
+        payload.sourceDir = QStringLiteral("/source");
+        FileEntry entry;
+        entry.name = QStringLiteral("sample.txt");
+        entry.fullPath = QStringLiteral("/source/sample.txt");
+        payload.entries.push_back(entry);
+
+        int drops = 0;
+        bool moved = false;
+        connect(&view, &FileTableView::internalEntriesDropped, this,
+                [&](const XsyncMimePayload& result, const QString& destination) {
+            ++drops;
+            moved = result.isCut;
+            QCOMPARE(destination, QStringLiteral("/destination"));
+        });
+        const auto dropOn = [&](const EndpointSpec& destination) {
+            view.setContextInfo(destination, QStringLiteral("/destination"));
+            QMimeData mime;
+            mime.setData(QString::fromLatin1(kXsyncMimeType), FileTableView::encodePayload(payload));
+            QDropEvent event(QPointF(0, 0), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            view.dropEvent(&event);
+            QVERIFY(event.isAccepted());
+        };
+
+        dropOn(EndpointSpec::remote(target));
+        QCOMPARE(drops, 1);
+        QVERIFY(moved);
+
+        auto differentHost = target;
+        differentHost.host = QStringLiteral("other.example.test");
+        dropOn(EndpointSpec::remote(differentHost));
+        QCOMPARE(drops, 2);
+        QVERIFY(!moved);
+
+        auto differentAccount = target;
+        differentAccount.username = QStringLiteral("bob");
+        dropOn(EndpointSpec::remote(differentAccount));
+        QCOMPARE(drops, 3);
+        QVERIFY(!moved);
+
+        auto differentRoute = target;
+        differentRoute.useJumpHost = true;
+        differentRoute.jumpHost = QStringLiteral("bastion.example.test");
+        dropOn(EndpointSpec::remote(differentRoute));
+        QCOMPARE(drops, 4);
+        QVERIFY(!moved);
+    }
+
     void testCutPasteWithinLocalSessionMovesWithoutQueue() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

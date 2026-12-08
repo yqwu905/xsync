@@ -147,14 +147,18 @@ struct EndpointSpec {
 
     QString label() const;
 
-    bool isSameSession(const EndpointSpec& other) const {
+    // Different profile IDs can point at the same filesystem through the
+    // same SSH route. Different accounts may see different SFTP roots.
+    bool sharesFileNamespace(const EndpointSpec& other) const {
         if (isLocal() || other.isLocal()) return isLocal() && other.isLocal();
         const auto& peer = other.session;
-        return !session.id.isEmpty() && session.id == peer.id &&
-               session.host == peer.host && session.port == peer.port && session.username == peer.username &&
+        return session.isValid() && peer.isValid() &&
+               session.host.compare(peer.host, Qt::CaseInsensitive) == 0 &&
+               session.port == peer.port && session.username == peer.username &&
                session.useJumpHost == peer.useJumpHost &&
-               (!session.useJumpHost || (session.jumpHost == peer.jumpHost &&
-                 session.jumpPort == peer.jumpPort && session.jumpUsername == peer.jumpUsername));
+               (!session.useJumpHost || (
+                   session.jumpHost.compare(peer.jumpHost, Qt::CaseInsensitive) == 0 &&
+                   session.jumpPort == peer.jumpPort && session.jumpUsername == peer.jumpUsername));
     }
 
     QString cacheKey() const {

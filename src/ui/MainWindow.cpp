@@ -579,7 +579,7 @@ void MainWindow::wirePane(FilePane* pane) {
             auto* window = qobject_cast<MainWindow*>(widget);
             if (!window) continue;
             for (auto* other : window->findChildren<FilePane*>()) {
-                if (pane->endpoint().isSameSession(other->endpoint()) && paths.contains(other->currentPath()))
+                if (pane->endpoint().sharesFileNamespace(other->endpoint()) && paths.contains(other->currentPath()))
                     other->refresh();
             }
         }
@@ -620,7 +620,7 @@ void MainWindow::enqueueEntriesTransfer(const EndpointSpec& srcEp,
 
     const QString dstDir = targetDir.isEmpty() ? destPane->currentPath() : targetDir;
     if (dstDir.isEmpty()) return;
-    if (isCut && srcEp.isSameSession(destPane->endpoint())) {
+    if (isCut && srcEp.sharesFileNamespace(destPane->endpoint())) {
         destPane->moveEntriesHere(entries, dstDir);
         return;
     }
