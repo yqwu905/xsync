@@ -72,8 +72,10 @@ public:
     void chmodSelected();
     void copySelection(bool isCut);
     void pasteClipboard();
+    void moveEntriesHere(const std::vector<FileEntry>& entries, const QString& targetDir);
 
 signals:
+    void directoriesChanged(const QStringList& paths);
     void tabTitleChanged(const QString& title);
     void transferToOppositeRequested(xsync::FilePane* sourcePane,
                                      const std::vector<xsync::FileEntry>& entries);
@@ -91,6 +93,7 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    void showMoveResult(const QStringList& directories, int failed, const QString& firstError);
     void setupUi();
     void startRemoteWorker();
     void stopRemoteWorker();

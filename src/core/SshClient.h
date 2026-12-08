@@ -89,7 +89,8 @@ public:
     bool renamePath(const QString& oldPath,
                     const QString& newPath,
                     QString& errorOut,
-                    const std::atomic<bool>* cancelFlag = nullptr);
+                    const std::atomic<bool>* cancelFlag = nullptr,
+                    bool overwrite = true);
     bool removeFile(const QString& remotePath,
                     QString& errorOut,
                     const std::atomic<bool>* cancelFlag = nullptr);

@@ -337,7 +337,7 @@
   "Default": "默认",
   "192.168.1.10 / host": "192.168.1.10 / 主机名",
   "Navigation failed: %1": "无法打开目录：%1",
-  "<h3>xsync 1.0.5</h3><p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p><ul><li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li><li><b>Remote ↔ Remote:</b> Direct server-to-server rsync/scp with automatic fallback to zero-disk 256 KiB streaming relay</li><li><b>Productivity:</b> Multi-window, multi-tab panes, Explorer Drag & Drop, Ctrl+C / Ctrl+V</li><li><b>Engine:</b> Qt %1 + libssh2 %2 + OpenSSL</li><li><b>Local Capabilities:</b> %3</li><li><b>Current Process RAM:</b> %4 MB</li></ul>": "<h3>xsync 1.0.5</h3><p>轻量级原生 C++17 / Qt6 文件传输客户端。</p><ul><li><b>协议：</b>小文件优先用 SFTP，较大的文件在支持时优先用 rsync。</li><li><b>远端互传：</b>支持服务器间 rsync / SCP 直连和 256 KiB 缓冲的本地流式中转。</li><li><b>操作：</b>支持多窗口、多标签、文件拖放，以及 Ctrl+C / Ctrl+V。</li><li><b>组件：</b>Qt %1 + libssh2 %2 + OpenSSL</li><li><b>本地协议：</b>%3</li><li><b>进程内存：</b>%4 MB</li></ul>",
+  "<h3>xsync 1.0.6</h3><p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p><ul><li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li><li><b>Remote ↔ Remote:</b> Direct server-to-server rsync/scp with automatic fallback to zero-disk 256 KiB streaming relay</li><li><b>Productivity:</b> Multi-window, multi-tab panes, Explorer Drag & Drop, Ctrl+C / Ctrl+V</li><li><b>Engine:</b> Qt %1 + libssh2 %2 + OpenSSL</li><li><b>Local Capabilities:</b> %3</li><li><b>Current Process RAM:</b> %4 MB</li></ul>": "<h3>xsync 1.0.6</h3><p>轻量级原生 C++17 / Qt6 文件传输客户端。</p><ul><li><b>协议：</b>小文件优先用 SFTP，较大的文件在支持时优先用 rsync。</li><li><b>远端互传：</b>支持服务器间 rsync / SCP 直连和 256 KiB 缓冲的本地流式中转。</li><li><b>操作：</b>支持多窗口、多标签、文件拖放，以及 Ctrl+C / Ctrl+V。</li><li><b>组件：</b>Qt %1 + libssh2 %2 + OpenSSL</li><li><b>本地协议：</b>%3</li><li><b>进程内存：</b>%4 MB</li></ul>",
   "Agent transfer request": "Agent 传输请求",
   "Allow this transfer? Existing destination files may be replaced.": "允许这次传输吗？目标位置的同名文件可能被覆盖。",
   "Session: %1\nFrom: %2\nTo directory: %3": "会话：%1\n来源：%2\n目标目录：%3",
@@ -356,5 +356,8 @@
   "Client configuration copied.": "已复制客户端配置。",
   "Guide copied.": "已复制接入说明。",
   "Agent transfer awaiting approval": "Agent 传输等待确认",
-  "Click to review the request in xsync.": "点击在 xsync 中查看并确认请求。"
+  "Click to review the request in xsync.": "点击在 xsync 中查看并确认请求。",
+  "Move failed": "移动失败",
+  "Could not move %1 item(s).\n%2": "未能移动 %1 项。\n%2",
+  "Invalid path for a direct move.": "该路径不适用于直接移动。"
 }

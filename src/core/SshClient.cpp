@@ -1095,23 +1095,28 @@ bool SshClient::mkdirRecursive(const QString& remotePath,
 bool SshClient::renamePath(const QString& oldPath,
                            const QString& newPath,
                            QString& errorOut,
-                           const std::atomic<bool>* cancelFlag) {
+                           const std::atomic<bool>* cancelFlag,
+                           bool overwrite) {
     const QString o = normalizeRemotePath(oldPath);
     const QString n = normalizeRemotePath(newPath);
     if (ensureSftp(errorOut, cancelFlag)) {
         const QByteArray oUtf8 = o.toUtf8();
         const QByteArray nUtf8 = n.toUtf8();
+        const long flags = overwrite ? LIBSSH2_SFTP_RENAME_OVERWRITE |
+                                        LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE : 0;
         int rc = 0;
         while ((rc = libssh2_sftp_rename_ex(sftp_,
                                             oUtf8.constData(), static_cast<unsigned>(oUtf8.size()),
                                             nUtf8.constData(), static_cast<unsigned>(nUtf8.size()),
-                                            LIBSSH2_SFTP_RENAME_OVERWRITE |
-                                                LIBSSH2_SFTP_RENAME_ATOMIC |
-                                                LIBSSH2_SFTP_RENAME_NATIVE)) == LIBSSH2_ERROR_EAGAIN) {
+                                            flags)) == LIBSSH2_ERROR_EAGAIN) {
             if (!waitSocket(100, cancelFlag)) return false;
         }
         if (rc == 0) return true;
         errorOut = lastSftpError(QStringLiteral("Rename failed"));
+        return false;
+    }
+    if (!overwrite) {
+        errorOut = QStringLiteral("SFTP is required to move without replacing an existing file: %1").arg(errorOut);
         return false;
     }
     ExecResult r = execCommand(QStringLiteral("mv -f %1 %2")

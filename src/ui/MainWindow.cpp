@@ -574,6 +574,17 @@ void MainWindow::wirePane(FilePane* pane) {
                 enqueueLocalPathsTransfer(localPaths, dstPane, targetDir);
             });
 
+    connect(pane, &FilePane::directoriesChanged, this, [pane](const QStringList& paths) {
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            auto* window = qobject_cast<MainWindow*>(widget);
+            if (!window) continue;
+            for (auto* other : window->findChildren<FilePane*>()) {
+                if (pane->endpoint().isSameSession(other->endpoint()) && paths.contains(other->currentPath()))
+                    other->refresh();
+            }
+        }
+    });
+
     connect(pane, &FilePane::internalEntriesDroppedToPane, this,
             [this](FilePane* dstPane, const XsyncMimePayload& payload, const QString& targetDir) {
                 enqueueEntriesTransfer(payload.sourceEndpoint, payload.entries, payload.isCut,
@@ -607,11 +618,15 @@ void MainWindow::enqueueEntriesTransfer(const EndpointSpec& srcEp,
         return;
     }
 
-    const auto globalProto = static_cast<ProtocolPreference>(protoPrefCombo_->currentData().toInt());
-    const auto globalR2R = static_cast<RemoteToRemotePolicy>(r2rPolicyCombo_->currentData().toInt());
-
     const QString dstDir = targetDir.isEmpty() ? destPane->currentPath() : targetDir;
     if (dstDir.isEmpty()) return;
+    if (isCut && srcEp.isSameSession(destPane->endpoint())) {
+        destPane->moveEntriesHere(entries, dstDir);
+        return;
+    }
+
+    const auto globalProto = static_cast<ProtocolPreference>(protoPrefCombo_->currentData().toInt());
+    const auto globalR2R = static_cast<RemoteToRemotePolicy>(r2rPolicyCombo_->currentData().toInt());
 
     for (const FileEntry& e : entries) {
         TransferTask task;
@@ -780,7 +795,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.5</h3>"
+            "<h3>xsync 1.0.6</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"
