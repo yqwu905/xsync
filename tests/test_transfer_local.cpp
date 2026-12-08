@@ -20,6 +20,21 @@ using namespace xsync;
 class TestTransferLocal : public QObject {
     Q_OBJECT
 private slots:
+    void testPendingTransfersBlockUpdatesWhileQueueIsPaused() {
+        TransferManager manager;
+        QVERIFY(!manager.hasUnfinishedTransfers());
+        manager.setPaused(true);
+        TransferTask task;
+        task.sourcePath = QStringLiteral("/unused/source");
+        task.destDir = QStringLiteral("/unused/destination");
+        const auto id = manager.enqueueTask(task);
+        QVERIFY(manager.hasUnfinishedTransfers());
+        manager.pauseTask(id);
+        QVERIFY(manager.hasUnfinishedTransfers());
+        manager.cancelTask(id);
+        QVERIFY(!manager.hasUnfinishedTransfers());
+    }
+
     void testLocalFileAndDirectoryTransfer() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

@@ -1,4 +1,5 @@
 #include "core/ProtocolNegotiator.h"
+#include "core/ReleaseUpdate.h"
 #include "core/SecretStore.h"
 #include "core/SessionStore.h"
 #include "core/ShellUtils.h"
@@ -9,6 +10,8 @@
 #include "ui/SessionEditDialog.h"
 
 #include <QDir>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
@@ -18,6 +21,42 @@ using namespace xsync;
 class TestCore : public QObject {
     Q_OBJECT
 private slots:
+    void testUpdaterSelectsStableOfficialAssets() {
+        const auto officialBase = QStringLiteral("https://github.com/yqwu905/xsync/releases/download/v1.10.0/");
+        QJsonObject installer{
+            {"name", "xsync-windows-x64-setup.exe"}, {"state", "uploaded"}, {"size", 12345},
+            {"browser_download_url", officialBase + "xsync-windows-x64-setup.exe"},
+            {"digest", QStringLiteral("sha256:") + QString(64, QLatin1Char('a'))}
+        };
+        const QJsonObject portable{
+            {"name", "xsync-windows-x64-portable.zip"}, {"state", "uploaded"}, {"size", 54321},
+            {"browser_download_url", officialBase + "xsync-windows-x64-portable.zip"}
+        };
+        QJsonObject metadata{{"tag_name", "v1.10.0"}, {"draft", false}, {"prerelease", false},
+                             {"assets", QJsonArray{installer, portable}}};
+        auto release = parseStableRelease(metadata);
+        QVERIFY(release);
+        QVERIFY(QVersionNumber::compare(release->version, QVersionNumber(1, 9, 9)) > 0);
+        QCOMPARE(release->installer.sha256, QByteArray(32, char(0xaa)));
+        QCOMPARE(release->installer.size, qint64(12345));
+        QVERIFY(release->portable.url.isValid());
+
+        installer["digest"] = "sha256:not-a-hash";
+        metadata["assets"] = QJsonArray{installer, portable};
+        release = parseStableRelease(metadata);
+        QVERIFY(release && release->installer.sha256.isEmpty());
+
+        installer["browser_download_url"] = "https://github.com/another/xsync/releases/download/v1.10.0/xsync-windows-x64-setup.exe";
+        metadata["assets"] = QJsonArray{installer, portable};
+        release = parseStableRelease(metadata);
+        QVERIFY(release && release->installer.url.isEmpty());
+        metadata["prerelease"] = true;
+        QVERIFY(!parseStableRelease(metadata));
+        metadata["prerelease"] = false;
+        metadata["draft"] = true;
+        QVERIFY(!parseStableRelease(metadata));
+    }
+
     void testShellQuotePosix() {
         QCOMPARE(ShellUtils::shellQuotePosix(QStringLiteral("/tmp/hello world.txt")),
                  QStringLiteral("'/tmp/hello world.txt'"));

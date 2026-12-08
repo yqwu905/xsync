@@ -845,6 +845,14 @@ void TransferManager::clearCapabilityCache() {
     capCache_.clear();
 }
 
+bool TransferManager::hasUnfinishedTransfers() const {
+    return inFlightCount_ > 0 ||
+           std::any_of(batches_.begin(), batches_.end(), [](const TransferBatch& batch) { return batch.isScanning; }) ||
+           std::any_of(tasks_.begin(), tasks_.end(), [](const TransferTask& task) {
+               return !isTaskTerminal(task.status);
+           });
+}
+
 int TransferManager::activeCount() const {
     int count = 0;
     for (const TransferTask& t : tasks_) {

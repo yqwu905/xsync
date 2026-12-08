@@ -67,6 +67,10 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 ./scripts/build_linux.sh
 ```
 
+## Windows 应用内更新
+
+在 **帮助 → 检查更新** 查看上游 GitHub 的最新正式版本。安装版可点击 **下载并安装**，xsync 会检查安装包大小和 SHA-256，等传输队列空闲后退出并启动安装器。关闭更新窗口可取消尚未安装的更新。便携版可用同一入口下载新版 ZIP，再解压到新的目录。
+
 ## 本机 MCP（试用）
 
 Windows 上打开 **帮助 → Agent / MCP**，点击 **启动服务**，然后复制客户端配置。Agent 使用该配置启动同一个 xsync 可执行文件，通过标准 MCP stdio 协议发现工具并提交传输。每次提交都需要在 xsync 中确认。
