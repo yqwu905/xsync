@@ -325,6 +325,9 @@ void MainWindow::setupMenus() {
 
     auto* helpMenu = menuBar()->addMenu(QCoreApplication::translate("xsync", "&Help"));
     helpMenu->addAction(QCoreApplication::translate("xsync", "Agent / MCP"), this, &MainWindow::mcpSettingsRequested);
+#ifdef Q_OS_WIN
+    helpMenu->addAction(QCoreApplication::translate("xsync", "Check for Updates"), this, &MainWindow::checkForUpdatesRequested);
+#endif
     helpMenu->addAction(QCoreApplication::translate("xsync", "About xsync..."), this, &MainWindow::showAboutDialog);
 }
 
@@ -795,7 +798,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.7</h3>"
+            "<h3>xsync 1.0.8</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"

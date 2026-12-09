@@ -45,6 +45,7 @@ public:
 
 signals:
     void mcpSettingsRequested();
+    void checkForUpdatesRequested();
 
 protected:
     void closeEvent(QCloseEvent* event) override;

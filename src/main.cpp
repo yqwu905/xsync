@@ -6,11 +6,14 @@
 #include "mcp/McpServer.h"
 #include "ui/MainWindow.h"
 #include "ui/ThemeManager.h"
+#include "ui/UpdateDialog.h"
 
 #include <QApplication>
+#include <QDialog>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMessageBox>
 #include <QPixmap>
 #include <QStatusBar>
 #include <QSettings>
@@ -18,6 +21,7 @@
 #include <QTranslator>
 #include <cstring>
 #include <cstdio>
+#include <optional>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -92,7 +96,7 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1 && std::strcmp(argv[1], "--mcp") == 0) {
         QCoreApplication app(argc, argv);
-        app.setApplicationVersion(QStringLiteral("1.0.7"));
+        app.setApplicationVersion(QStringLiteral("1.0.8"));
         return xsync::runMcpStdio();
     }
 
@@ -101,7 +105,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("xsync"));
     app.setOrganizationName(QStringLiteral("xsync"));
-    app.setApplicationVersion(QStringLiteral("1.0.7"));
+    app.setApplicationVersion(QStringLiteral("1.0.8"));
     xsync::ThemeManager::initialize(app);
 
     qRegisterMetaType<xsync::PathBookmark>("xsync::PathBookmark");
@@ -137,11 +141,41 @@ int main(int argc, char* argv[]) {
             }
         }
     });
+    QPointer<QDialog> updateDialog;
+    std::optional<xsync::PreparedUpdate> pendingUpdate;
+    const auto onUpdateReady = [&app, &transferMgr, &pendingUpdate](xsync::PreparedUpdate update) {
+        pendingUpdate.emplace(std::move(update));
+        QTimer::singleShot(0, &app, [&transferMgr, &pendingUpdate]() {
+            if (transferMgr.hasUnfinishedTransfers()) {
+                pendingUpdate.reset();
+                QMessageBox::information(QApplication::activeWindow(),
+                    QCoreApplication::translate("xsync", "Check for Updates"),
+                    QCoreApplication::translate("xsync", "A transfer started. Check for updates again once the queue is idle."));
+                return;
+            }
+            QApplication::closeAllWindows();
+            // A window may reject being closed. In that case do not leave an
+            // installer waiting to launch on a later, unrelated exit.
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (qobject_cast<xsync::MainWindow*>(widget) && widget->isVisible()) {
+                    pendingUpdate.reset();
+                    break;
+                }
+            }
+        });
+    };
+
     xsync::MainWindow::NewWindowFactory factory;
-    factory = [&sessionStore, &transferMgr, &factory, &mcp](const xsync::SessionProfile* initSession) {
+    factory = [&sessionStore, &transferMgr, &factory, &mcp, &updateDialog, &onUpdateReady](const xsync::SessionProfile* initSession) {
         auto* win = new xsync::MainWindow(&sessionStore, &transferMgr, factory, initSession);
         QObject::connect(win, &xsync::MainWindow::mcpSettingsRequested, win,
                          [win, &mcp]() { xsync::showMcpDialog(mcp, win); });
+        QObject::connect(win, &xsync::MainWindow::checkForUpdatesRequested, win, [&transferMgr, &updateDialog, &onUpdateReady, win]() {
+            if (!updateDialog) updateDialog = xsync::showUpdateDialog(transferMgr, win, onUpdateReady);
+            updateDialog->show();
+            updateDialog->raise();
+            updateDialog->activateWindow();
+        });
         win->show();
         return win;
     };
@@ -164,6 +198,11 @@ int main(int argc, char* argv[]) {
 
     const int rc = app.exec();
     mcp.stop();
+    if (transferMgr.hasUnfinishedTransfers()) pendingUpdate.reset();
     transferMgr.shutdown();
+    if (pendingUpdate && !pendingUpdate->startInstaller()) {
+        QMessageBox::warning(nullptr, QCoreApplication::translate("xsync", "Check for Updates"),
+            QCoreApplication::translate("xsync", "Could not launch the Windows installer. Reopen xsync to try again."));
+    }
     return rc;
 }

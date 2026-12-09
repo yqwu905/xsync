@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(xsync VERSION 1.0.7 LANGUAGES C CXX)
+project(xsync VERSION 1.0.8 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -71,6 +71,8 @@ add_library(xsync_core STATIC
     src/core/SshClient.h
     src/core/SshClient.cpp
     src/core/ProtocolNegotiator.h
+    src/core/ReleaseUpdate.cpp
+    src/core/ReleaseUpdate.h
     src/core/ProtocolNegotiator.cpp
     src/core/FileSystemBackend.h
     src/core/FileSystemBackend.cpp
@@ -164,6 +166,8 @@ set(XSYNC_MAIN_SOURCES
     src/mcp/McpServer.h
     src/mcp/McpDialog.cpp
     src/mcp/McpDialog.h
+    src/ui/UpdateDialog.cpp
+    src/ui/UpdateDialog.h
 )
 if(WIN32)
     list(APPEND XSYNC_MAIN_SOURCES resources/app.rc)

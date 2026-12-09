@@ -70,6 +70,7 @@ public:
     const TransferTask* findTask(uint64_t taskId) const;
     std::vector<TransferTask> tasksInBatch(uint64_t batchId) const;
 
+    bool hasUnfinishedTransfers() const;
     int activeCount() const;
     int queuedCount() const;
     int failedCount() const;
