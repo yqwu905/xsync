@@ -96,7 +96,7 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1 && std::strcmp(argv[1], "--mcp") == 0) {
         QCoreApplication app(argc, argv);
-        app.setApplicationVersion(QStringLiteral("1.0.7"));
+        app.setApplicationVersion(QStringLiteral("1.0.8"));
         return xsync::runMcpStdio();
     }
 
@@ -105,7 +105,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("xsync"));
     app.setOrganizationName(QStringLiteral("xsync"));
-    app.setApplicationVersion(QStringLiteral("1.0.7"));
+    app.setApplicationVersion(QStringLiteral("1.0.8"));
     xsync::ThemeManager::initialize(app);
 
     qRegisterMetaType<xsync::PathBookmark>("xsync::PathBookmark");
