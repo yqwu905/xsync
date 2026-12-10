@@ -115,7 +115,7 @@ bool TransferManager::isTaskTerminal(TransferStatus st) {
 }
 
 bool TransferManager::isBatchTerminal(const TransferBatch& b) {
-    if (b.isScanning) return false;
+    if (b.isScanning || b.isCleaningBackup) return false;
     return isTaskTerminal(b.status);
 }
 
@@ -224,7 +224,7 @@ uint64_t TransferManager::enqueueDirectoryBatch(TransferTask dirTask) {
 void TransferManager::resolveFolderConflict(uint64_t batchId, FolderConflictAction action) {
     if (action == FolderConflictAction::Ask) return;
     for (auto& scan : scanWorkers_) {
-        if (scan.batchId == batchId) {
+        if (scan.batchId == batchId && scan.conflict) {
             auto pending = FolderConflictAction::Ask;
             scan.conflict->compare_exchange_strong(pending, action);
             return;
@@ -481,6 +481,10 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                 }
 
                 if (sharedOutcome->files.empty()) {
+                    if (!b.backupPath.isEmpty()) {
+                        finishFolderReplacement(b, false);
+                        return;
+                    }
                     b.totalFiles = 0;
                     b.completedFiles = 0;
                     b.progressPercent = 100;
@@ -549,12 +553,73 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
     scanWorkers_.push_back(std::move(handle));
 }
 
+void TransferManager::finishFolderReplacement(TransferBatch& batch, bool allowSourceDelete) {
+    cleanupFinishedScanners();
+    batch.isCleaningBackup = true;
+    batch.status = TransferStatus::Running;
+    batch.finishedAt = {};
+    batch.statusMessage = QCoreApplication::translate("xsync", "Removing temporary folder backup...");
+
+    ScanWorkerHandle handle;
+    handle.batchId = batch.id;
+    handle.cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    handle.doneFlag = std::make_shared<std::atomic<bool>>(false);
+    handle.thread = std::thread([this, id = batch.id, endpoint = batch.destEndpoint, path = batch.backupPath,
+                                 canceled = handle.cancelFlag, done = handle.doneFlag, allowSourceDelete]() {
+        QString error;
+        bool removed = false;
+        if (!canceled->load()) {
+            if (endpoint.isLocal()) {
+                removed = LocalFileSystem::removePath(path, error);
+            } else {
+                SshClient client;
+                if (client.connectToHost(endpoint.session, error, canceled.get())) {
+                    FileEntry backup;
+                    bool missing = false;
+                    if (client.statPath(path, backup, error, canceled.get(), &missing)) {
+                        removed = backup.isDir && !backup.isSymlink &&
+                                  client.removeDirRecursive(path, error, canceled.get());
+                    } else {
+                        removed = missing;
+                    }
+                }
+            }
+        }
+        done->store(true, std::memory_order_release);
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        QMetaObject::invokeMethod(this, [this, id, path, removed, error, allowSourceDelete]() {
+            cleanupFinishedScanners();
+            const int index = indexOfBatch(id);
+            if (index < 0) return;
+            auto& entry = batches_[static_cast<size_t>(index)];
+            entry.isCleaningBackup = false;
+            if (removed) {
+                entry.backupPath.clear();
+                recomputeBatchStats(id, allowSourceDelete);
+            } else {
+                entry.status = TransferStatus::Failed;
+                entry.finishedAt = QDateTime::currentDateTime();
+                entry.statusMessage = QCoreApplication::translate("xsync", "Transfer complete, backup cleanup failed");
+                entry.errorMessage = QCoreApplication::translate("xsync", "Could not remove temporary folder %1. %2")
+                                         .arg(path, error).trimmed();
+                emit batchUpdated(entry);
+                emit logMessage(entry.errorMessage);
+                enforceHistoryBound();
+            }
+            emit queueStatsChanged();
+        }, Qt::QueuedConnection);
+    });
+    scanWorkers_.push_back(std::move(handle));
+    emit batchUpdated(batch);
+    emit queueStatsChanged();
+}
+
 void TransferManager::recomputeBatchStats(uint64_t batchId, bool allowSourceDelete) {
     int bIdx = indexOfBatch(batchId);
     if (bIdx < 0) return;
 
     TransferBatch& b = batches_[static_cast<size_t>(bIdx)];
-    if (b.isScanning) return;
+    if (b.isScanning || b.isCleaningBackup) return;
 
     int total = 0;
     int completed = 0;
@@ -653,6 +718,12 @@ void TransferManager::recomputeBatchStats(uint64_t batchId, bool allowSourceDele
         b.progressPercent = 100;
         b.statusMessage = QCoreApplication::translate("xsync", "Completed (%1 files)").arg(completed);
         if (!b.finishedAt.isValid()) b.finishedAt = QDateTime::currentDateTime();
+    }
+
+    if (b.status == TransferStatus::Completed && !b.backupPath.isEmpty() &&
+        !batchHadManualRemoval_.value(batchId, false)) {
+        finishFolderReplacement(b, allowSourceDelete);
+        return;
     }
 
     emit batchUpdated(b);
@@ -988,7 +1059,7 @@ void TransferManager::clearCapabilityCache() {
 
 bool TransferManager::hasUnfinishedTransfers() const {
     return inFlightCount_ > 0 ||
-           std::any_of(batches_.begin(), batches_.end(), [](const TransferBatch& batch) { return batch.isScanning; }) ||
+           std::any_of(batches_.begin(), batches_.end(), [](const TransferBatch& batch) { return batch.isScanning || batch.isCleaningBackup; }) ||
            std::any_of(tasks_.begin(), tasks_.end(), [](const TransferTask& task) {
                return !isTaskTerminal(task.status);
            });
@@ -1002,7 +1073,7 @@ int TransferManager::activeCount() const {
         }
     }
     for (const TransferBatch& b : batches_) {
-        if (b.isScanning) ++count;
+        if (b.isScanning || b.isCleaningBackup) ++count;
     }
     return count;
 }

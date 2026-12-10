@@ -22,7 +22,7 @@ Start the desktop service from **Help → Agent / MCP**. Import the copied confi
 | --- | --- |
 | `list_sessions` | No arguments. Returns `sessions` with each registered session's `id`, `name`, and `group`. Use the ID to disambiguate duplicate names. |
 | `submit_transfer` | Supply `sessionId`, `direction` (`upload` or `download`), `sourceKind` (`file` or `directory`), `localPath`, and `remotePath`. Both paths must be absolute and visible to xsync. The receiving path is a directory. For a download, the local destination directory must already exist. Returns `transferId` and `kind` once queued. |
-| `transfer_status` | Supply `transferId`. Returns `status`, `progressPercent`, byte counters as decimal strings, speed in bytes per second, and any error message. A directory batch also returns file counts and a `backupPath` if the existing destination was replaced. |
+| `transfer_status` | Supply `transferId`. Returns `status`, `progressPercent`, byte counters as decimal strings, speed in bytes per second, and any error message. A directory batch also returns file counts and a `backupPath` while a temporary backup exists. |
 | `cancel_transfer` | Supply `transferId`. A true `cancelRequested` acknowledges the request. Poll status for the final outcome. |
 
 Example upload call, after obtaining the session ID:
@@ -31,4 +31,4 @@ Example upload call, after obtaining the session ID:
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"submit_transfer","arguments":{"sessionId":"<registered-session-id>","direction":"upload","sourceKind":"directory","localPath":"D:\\Images\\Samples","remotePath":"/data/images"}}}
 ```
 
-A submitted transfer needs confirmation in the desktop. If the destination already contains a folder with the same name, wait for the desktop user to choose merge, replace with a backup, or skip. Poll every few seconds until the state is `completed`, `failed`, or `canceled`. IDs refer to MCP jobs in the current desktop process and expire when the jobs leave the queue. Desktop notifications are separate from tool responses. On Windows, a background approval request can also flash the taskbar. Clicking the notification brings a pending approval to the front.
+A submitted transfer needs confirmation in the desktop. If the destination already contains a folder with the same name, wait for the desktop user to choose merge, replace, or skip. Poll every few seconds until the state is `completed`, `failed`, or `canceled`. IDs refer to MCP jobs in the current desktop process and expire when the jobs leave the queue. Desktop notifications are separate from tool responses. On Windows, a background approval request can also flash the taskbar. Clicking the notification brings a pending approval to the front.

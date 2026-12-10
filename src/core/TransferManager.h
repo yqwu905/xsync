@@ -128,6 +128,7 @@ private:
     void workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag);
     void cleanupExitedWorkers();
     void cleanupFinishedScanners();
+    void finishFolderReplacement(TransferBatch& batch, bool allowSourceDelete);
     void recomputeBatchStats(uint64_t batchId, bool allowSourceDelete = false);
     void enforceHistoryBound();
     void removeFinishedEntries(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds);

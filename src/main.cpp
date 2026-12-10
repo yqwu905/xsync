@@ -206,9 +206,9 @@ int main(int argc, char* argv[]) {
             const auto destination = batch && batch->destEndpoint.isRemote()
                 ? batch->destEndpoint.session.displayAddress() + QStringLiteral(" · ") + path : path;
             prompt->setText(tr("A folder already exists at %1.").arg(destination) + QStringLiteral("\n\n") +
-                            tr("Merge keeps destination-only files and may overwrite files with matching names. Replace saves the original folder as a backup beside it."));
+                            tr("Merge keeps destination-only files and may overwrite files with matching names. Replace temporarily keeps the original folder and removes it after the transfer succeeds."));
             auto* merge = prompt->addButton(tr("Merge"), QMessageBox::AcceptRole);
-            auto* replace = canReplace ? prompt->addButton(tr("Replace (keep backup)"), QMessageBox::DestructiveRole)
+            auto* replace = canReplace ? prompt->addButton(tr("Replace"), QMessageBox::DestructiveRole)
                                        : nullptr;
             auto* skip = prompt->addButton(tr("Skip"), QMessageBox::RejectRole);
             prompt->setDefaultButton(skip);

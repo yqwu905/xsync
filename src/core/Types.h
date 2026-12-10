@@ -247,6 +247,7 @@ struct TransferBatch {
     QString backupPath;
     bool deleteSourceAfter = false;
     bool isScanning = true;
+    bool isCleaningBackup = false;
     int totalFiles = 0;
     int completedFiles = 0;
     int failedFiles = 0;
