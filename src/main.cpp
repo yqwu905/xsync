@@ -9,7 +9,6 @@
 #include "ui/UpdateDialog.h"
 
 #include <QApplication>
-#include <QDialog>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -142,46 +141,37 @@ int main(int argc, char* argv[]) {
             }
         }
     });
-    QPointer<QDialog> updateDialog;
+    xsync::UpdateManager updates(transferMgr);
     std::optional<xsync::PreparedUpdate> pendingUpdate;
-    const auto onUpdateReady = [&app, &transferMgr, &pendingUpdate](xsync::PreparedUpdate update) {
-        pendingUpdate.emplace(std::move(update));
-        QTimer::singleShot(0, &app, [&transferMgr, &pendingUpdate]() {
-            if (transferMgr.hasUnfinishedTransfers()) {
-                pendingUpdate.reset();
-                QMessageBox::information(QApplication::activeWindow(),
-                    QCoreApplication::translate("xsync", "Check for Updates"),
-                    QCoreApplication::translate("xsync", "A transfer started. Check for updates again once the queue is idle."));
-                return;
-            }
-            QApplication::closeAllWindows();
-            // A window may reject being closed. In that case do not leave an
-            // installer waiting to launch on a later, unrelated exit.
-            for (auto* widget : QApplication::topLevelWidgets()) {
-                if (qobject_cast<xsync::MainWindow*>(widget) && widget->isVisible()) {
-                    pendingUpdate.reset();
-                    break;
-                }
-            }
-        });
-    };
+    QObject::connect(&updates, &xsync::UpdateManager::readyToQuit, &app, [&updates, &pendingUpdate]() {
+        QApplication::closeAllWindows();
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (qobject_cast<xsync::MainWindow*>(widget) && widget->isVisible()) return;
+        }
+        pendingUpdate = updates.takeInstaller();
+    });
 
     xsync::MainWindow::NewWindowFactory factory;
-    factory = [&sessionStore, &transferMgr, &factory, &mcp, &updateDialog, &onUpdateReady](const xsync::SessionProfile* initSession) {
+    factory = [&sessionStore, &transferMgr, &factory, &mcp, &updates](const xsync::SessionProfile* initSession) {
         auto* win = new xsync::MainWindow(&sessionStore, &transferMgr, factory, initSession);
         QObject::connect(win, &xsync::MainWindow::mcpSettingsRequested, win,
                          [win, &mcp]() { xsync::showMcpDialog(mcp, win); });
-        QObject::connect(win, &xsync::MainWindow::checkForUpdatesRequested, win, [&transferMgr, &updateDialog, &onUpdateReady, win]() {
-            if (!updateDialog) updateDialog = xsync::showUpdateDialog(transferMgr, win, onUpdateReady);
-            updateDialog->show();
-            updateDialog->raise();
-            updateDialog->activateWindow();
+#ifdef Q_OS_WIN
+        updates.attachWindow(win);
+        QObject::connect(win, &xsync::MainWindow::checkForUpdatesRequested, win,
+                         [&updates, win]() {
+            updates.checkLatest();
+            updates.showDialog(win);
         });
+#endif
         win->show();
         return win;
     };
 
     xsync::MainWindow* firstWindow = factory(nullptr);
+#ifdef Q_OS_WIN
+    updates.startPeriodicChecks();
+#endif
     if (app.arguments().contains(QStringLiteral("--enable-mcp")) && !mcp.listen())
         firstWindow->statusBar()->showMessage(mcp.errorString(), 10000);
 
