@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(xsync VERSION 1.0.9 LANGUAGES C CXX)
+project(xsync VERSION 1.0.10 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -134,6 +134,8 @@ add_library(xsync_ui STATIC
     src/ui/TransferQueueWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+    src/ui/UpdateDialog.cpp
+    src/ui/UpdateDialog.h
     resources/xsync.qrc
 )
 set_property(SOURCE resources/xsync.qrc PROPERTY AUTORCC_OPTIONS "--no-zstd")
@@ -166,8 +168,6 @@ set(XSYNC_MAIN_SOURCES
     src/mcp/McpServer.h
     src/mcp/McpDialog.cpp
     src/mcp/McpDialog.h
-    src/ui/UpdateDialog.cpp
-    src/ui/UpdateDialog.h
 )
 if(WIN32)
     list(APPEND XSYNC_MAIN_SOURCES resources/app.rc)
@@ -198,6 +198,10 @@ if(XSYNC_BUILD_TESTS)
     add_executable(test_transfer_local tests/test_transfer_local.cpp)
     target_link_libraries(test_transfer_local PRIVATE xsync_ui Qt6::Test)
     add_test(NAME test_transfer_local COMMAND test_transfer_local -o -,txt)
+
+    add_executable(test_update tests/test_update.cpp)
+    target_link_libraries(test_update PRIVATE xsync_ui Qt6::Test)
+    add_test(NAME test_update COMMAND test_update -o -,txt)
 
     add_executable(test_ui tests/test_ui.cpp)
     target_link_libraries(test_ui PRIVATE xsync_ui Qt6::Test)
