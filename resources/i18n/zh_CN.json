@@ -378,5 +378,13 @@
   "Could not prepare the update. %1": "无法准备更新。%1",
   "The installer is verified. xsync will close and start it when all transfers finish. Resume or cancel any unfinished transfers to continue.": "安装包校验通过。所有传输结束后，xsync 会关闭并启动安装程序。请继续或取消尚未结束的传输。",
   "A transfer started. Check for updates again once the queue is idle.": "有新传输已启动。队列空闲后请重新检查更新。",
-  "Could not launch the Windows installer. Reopen xsync to try again.": "无法启动 Windows 安装程序。请重新打开 xsync 后重试。"
+  "Could not launch the Windows installer. Reopen xsync to try again.": "无法启动 Windows 安装程序。请重新打开 xsync 后重试。",
+  "Folder already exists": "目标文件夹已存在",
+  "A folder already exists at %1.": "%1 已有同名文件夹。",
+  "Merge keeps destination-only files and may overwrite files with matching names. Replace saves the original folder as a backup beside it.": "合并会保留目标中独有的文件，并可能覆盖同名文件。替换会将原目录保存为同级备份。",
+  "Merge": "合并",
+  "Replace (keep backup)": "替换（保留备份）",
+  "Skip": "跳过",
+  "Skipped": "已跳过",
+  "Original folder saved as %1": "原文件夹已备份到 %1"
 }

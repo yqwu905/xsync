@@ -31,6 +31,7 @@ public:
     // Enqueues a single file (standalone task) or a directory (auto-expanded TransferBatch).
     // Returns task ID for standalone files, or batch ID for directories.
     uint64_t enqueueTask(TransferTask task);
+    void resolveFolderConflict(uint64_t batchId, FolderConflictAction action);
 
     // Individual file task controls (work on standalone files OR specific files inside a folder)
     void pauseTask(uint64_t taskId);
@@ -79,6 +80,7 @@ public:
     void shutdown();
 
 signals:
+    void folderConflictDetected(uint64_t batchId, const QString& path, bool canReplace);
     void batchAdded(const xsync::TransferBatch& batch);
     void batchUpdated(const xsync::TransferBatch& batch);
     void batchRemoved(uint64_t batchId);
@@ -113,13 +115,14 @@ private:
         uint64_t batchId = 0;
         std::shared_ptr<std::atomic<bool>> cancelFlag;
         std::shared_ptr<std::atomic<bool>> doneFlag;
+        std::shared_ptr<std::atomic<FolderConflictAction>> conflict;
         std::thread thread;
     };
 
     uint64_t enqueueDirectoryBatch(TransferTask dirTask);
     void startDirectoryScan(const TransferBatch& batch,
                             ProtocolPreference protoPref,
-                            RemoteToRemotePolicy r2rPolicy);
+                            RemoteToRemotePolicy r2rPolicy, FolderConflictAction folderConflict);
     void scheduleNext();
     void ensureWorkerCapacity();
     void workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag);

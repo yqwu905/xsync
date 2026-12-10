@@ -20,6 +20,66 @@ using namespace xsync;
 class TestTransferLocal : public QObject {
     Q_OBJECT
 private slots:
+    void testFolderConflictChoices() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir root(temp.path());
+        QVERIFY(root.mkpath("source/folder"));
+        for (const auto& directory : {"merge/folder", "replace/folder", "skip/folder"})
+            QVERIFY(root.mkpath(QString::fromLatin1(directory)));
+        const auto write = [&](const QString& path, const QByteArray& contents) {
+            QFile file(root.filePath(path));
+            return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+        };
+        QVERIFY(write("source/folder/new.txt", "new"));
+        for (const auto& destination : {"merge", "replace", "skip"})
+            QVERIFY(write(QString::fromLatin1(destination) + "/folder/old.txt", "old"));
+
+        TransferManager transfers;
+        FolderConflictAction choice = FolderConflictAction::Skip;
+        int prompts = 0;
+        connect(&transfers, &TransferManager::folderConflictDetected, this,
+                [&](uint64_t id, const QString& path, bool canReplace) {
+            ++prompts;
+            QVERIFY(path.endsWith("/folder"));
+            QVERIFY(canReplace);
+            transfers.resolveFolderConflict(id, choice);
+        });
+        const auto submit = [&](const QString& destination) {
+            TransferTask task;
+            task.sourceEndpoint = EndpointSpec::local();
+            task.destEndpoint = EndpointSpec::local();
+            task.sourcePath = root.filePath("source/folder");
+            task.destDir = root.filePath(destination);
+            task.isDir = true;
+            task.folderConflict = FolderConflictAction::Ask;
+            return transfers.enqueueTask(std::move(task));
+        };
+
+        const auto skipped = submit("skip");
+        QTRY_COMPARE(transfers.findBatch(skipped)->status, TransferStatus::Canceled);
+        QVERIFY(root.exists("skip/folder/old.txt"));
+        QVERIFY(!root.exists("skip/folder/new.txt"));
+        QVERIFY(transfers.tasksInBatch(skipped).empty());
+
+        choice = FolderConflictAction::Merge;
+        const auto merged = submit("merge");
+        QTRY_COMPARE(transfers.findBatch(merged)->status, TransferStatus::Completed);
+        QVERIFY(root.exists("merge/folder/old.txt"));
+        QVERIFY(root.exists("merge/folder/new.txt"));
+        QVERIFY(transfers.findBatch(merged)->backupPath.isEmpty());
+
+        choice = FolderConflictAction::Replace;
+        const auto replaced = submit("replace");
+        QTRY_COMPARE(transfers.findBatch(replaced)->status, TransferStatus::Completed);
+        QVERIFY(!root.exists("replace/folder/old.txt"));
+        QVERIFY(root.exists("replace/folder/new.txt"));
+        const QDir backup(transfers.findBatch(replaced)->backupPath);
+        QVERIFY(backup.exists("old.txt"));
+        QVERIFY(!backup.exists("new.txt"));
+        QCOMPARE(prompts, 3);
+    }
+
     void testPendingTransfersBlockUpdatesWhileQueueIsPaused() {
         TransferManager manager;
         QVERIFY(!manager.hasUnfinishedTransfers());

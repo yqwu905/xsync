@@ -67,6 +67,10 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 ./scripts/build_linux.sh
 ```
 
+## 同名文件夹传输
+
+目标已有同名文件夹时，可以合并、替换或跳过。合并保留目标独有的文件，同名文件按传输协议处理。替换会先把整个旧目录移到同级的 `xsync-backup-…` 目录，原目录的备份会保留，队列和活动日志可查看备份路径。远端替换需要 SFTP。
+
 ## Windows 应用内更新
 
 在 **帮助 → 检查更新** 查看上游 GitHub 的最新正式版本。安装版可点击 **下载并安装**，xsync 会检查安装包大小和 SHA-256，等传输队列空闲后退出并启动安装器。关闭更新窗口可取消尚未安装的更新。便携版可用同一入口下载新版 ZIP，再解压到新的目录。

@@ -639,6 +639,7 @@ void MainWindow::enqueueEntriesTransfer(const EndpointSpec& srcEp,
         task.destDir = dstDir;
         task.itemName = e.name;
         task.isDir = e.isDir;
+        task.folderConflict = FolderConflictAction::Ask;
         task.totalBytes = e.size;
         task.deleteSourceAfter = isCut;
         task.targetPaneId = destPane->paneId();

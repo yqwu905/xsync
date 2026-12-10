@@ -9,7 +9,9 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QMetaMethod>
 #include <QMetaObject>
+#include <QUuid>
 #include <algorithm>
 #include <chrono>
 
@@ -28,6 +30,8 @@ struct ScannedFile {
 struct ScanOutcome {
     bool ok = false;
     QString error;
+    QString backupPath;
+    bool skipped = false;
     std::vector<QString> subdirs;
     std::vector<ScannedFile> files;
 };
@@ -213,14 +217,44 @@ uint64_t TransferManager::enqueueDirectoryBatch(TransferTask dirTask) {
     emit batchAdded(batch);
     emit queueStatsChanged();
 
-    startDirectoryScan(batch, dirTask.protocolPreference, dirTask.r2rPolicy);
+    startDirectoryScan(batch, dirTask.protocolPreference, dirTask.r2rPolicy, dirTask.folderConflict);
     return batch.id;
+}
+
+void TransferManager::resolveFolderConflict(uint64_t batchId, FolderConflictAction action) {
+    if (action == FolderConflictAction::Ask) return;
+    for (auto& scan : scanWorkers_) {
+        if (scan.batchId == batchId) {
+            auto pending = FolderConflictAction::Ask;
+            scan.conflict->compare_exchange_strong(pending, action);
+            return;
+        }
+    }
 }
 
 void TransferManager::startDirectoryScan(const TransferBatch& batch,
                                          ProtocolPreference protoPref,
-                                         RemoteToRemotePolicy r2rPolicy) {
+                                         RemoteToRemotePolicy r2rPolicy,
+                                         FolderConflictAction folderConflict) {
     cleanupFinishedScanners();
+
+    const bool localTarget = batch.destEndpoint.isLocal();
+    const auto join = localTarget ? LocalFileSystem::joinPath : joinRemotePath;
+    const auto targetRoot = join(batch.destDir, batch.itemName);
+#ifdef Q_OS_WIN
+    const auto sensitivity = localTarget ? Qt::CaseInsensitive : Qt::CaseSensitive;
+#else
+    const auto sensitivity = Qt::CaseSensitive;
+#endif
+    const bool destinationBusy = folderConflict != FolderConflictAction::Merge &&
+        std::any_of(batches_.begin(), batches_.end(), [&](const TransferBatch& pending) {
+            if (pending.id == batch.id || isBatchTerminal(pending) ||
+                !pending.destEndpoint.sharesFileNamespace(batch.destEndpoint)) return false;
+            const auto other = join(pending.destDir, pending.itemName);
+            return targetRoot.compare(other, sensitivity) == 0 ||
+                   targetRoot.startsWith(other + '/', sensitivity) ||
+                   other.startsWith(targetRoot + '/', sensitivity);
+        });
 
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     auto doneFlag = std::make_shared<std::atomic<bool>>(false);
@@ -229,11 +263,15 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
     handle.batchId = batch.id;
     handle.cancelFlag = cancelFlag;
     handle.doneFlag = doneFlag;
+    handle.conflict = std::make_shared<std::atomic<FolderConflictAction>>(folderConflict);
 
-    handle.thread = std::thread([this, batch, protoPref, r2rPolicy, cancelFlag, doneFlag]() {
+    handle.thread = std::thread([this, batch, protoPref, r2rPolicy, cancelFlag, doneFlag, destinationBusy,
+                                 conflict = handle.conflict]() {
         ScanOutcome outcome;
 
-        if (batch.sourceEndpoint.isLocal()) {
+        if (destinationBusy) {
+            outcome.error = QStringLiteral("Another folder transfer is already writing to this destination.");
+        } else if (batch.sourceEndpoint.isLocal()) {
             QFileInfo rootInfo(batch.sourcePath);
             if (!rootInfo.exists() || !rootInfo.isDir()) {
                 outcome.error = QStringLiteral("Source directory not found: %1").arg(batch.sourcePath);
@@ -277,27 +315,122 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
             }
         }
 
-        // Pre-create target root directory + empty subdirectories so even empty folders are preserved
+        // Prepare the destination before publishing any file tasks.
         if (outcome.ok && !cancelFlag->load(std::memory_order_relaxed)) {
-            if (batch.destEndpoint.isLocal()) {
-                QString mkErr;
-                const QString dstRoot = LocalFileSystem::joinPath(batch.destDir, batch.itemName);
-                LocalFileSystem::mkdir(dstRoot, mkErr);
-                for (const QString& sub : outcome.subdirs) {
-                    LocalFileSystem::mkdir(LocalFileSystem::joinPath(dstRoot, sub), mkErr);
-                }
-            } else {
-                SshClient dstClient;
-                QString err;
-                if (dstClient.connectToHost(batch.destEndpoint.session, err, cancelFlag.get())) {
-                    const QString dstRoot = joinRemotePath(batch.destDir, batch.itemName);
-                    dstClient.mkdirRecursive(dstRoot, err, cancelFlag.get());
-                    for (const QString& sub : outcome.subdirs) {
-                        if (cancelFlag->load(std::memory_order_relaxed)) break;
-                        dstClient.mkdirRecursive(joinRemotePath(dstRoot, sub), err, cancelFlag.get());
+            const bool local = batch.destEndpoint.isLocal();
+            const auto join = local ? LocalFileSystem::joinPath : joinRemotePath;
+            const QString root = join(batch.destDir, batch.itemName);
+            const auto prepare = [&]() {
+                SshClient remote;
+                if (!local && !remote.connectToHost(batch.destEndpoint.session, outcome.error, cancelFlag.get()))
+                    return false;
+
+                bool exists = false;
+                bool folder = false;
+                bool canReplace = true;
+                if (conflict->load() != FolderConflictAction::Merge) {
+                    if (local) {
+                        const QFileInfo target(root);
+                        exists = target.exists() || target.isSymLink();
+                        folder = target.isDir() && !target.isSymLink();
+                    } else {
+                        FileEntry target;
+                        bool missing = false;
+                        if (remote.statPath(root, target, outcome.error, cancelFlag.get(), &missing)) {
+                            exists = true;
+                            folder = target.isDir && !target.isSymlink;
+                        } else if (!missing) {
+                            if (remote.hasSftp()) return false;
+                            canReplace = false;
+                            std::vector<FileEntry> siblings;
+                            if (!remote.listDirectory(batch.destDir, siblings, outcome.error, cancelFlag.get()))
+                                return false;
+                            const auto match = std::find_if(siblings.begin(), siblings.end(), [&](const FileEntry& item) {
+                                return item.name == batch.itemName;
+                            });
+                            exists = match != siblings.end();
+                            folder = exists && match->isDir && !match->isSymlink;
+                        }
+                    }
+
+                    if (exists && !folder) {
+                        outcome.error = QStringLiteral("Destination exists and is not a regular directory: %1").arg(root);
+                        return false;
+                    }
+
+                    if (batch.sourceEndpoint.sharesFileNamespace(batch.destEndpoint)) {
+                        const auto source = local ? QDir::cleanPath(batch.sourcePath) : normalizeRemotePath(batch.sourcePath);
+                        auto target = local ? QDir::cleanPath(root) : normalizeRemotePath(root);
+                        auto original = source;
+                        if (local) {
+                            const auto canonicalSource = QFileInfo(source).canonicalFilePath();
+                            auto canonicalTarget = QFileInfo(root).canonicalFilePath();
+                            if (canonicalTarget.isEmpty()) {
+                                const auto parent = QFileInfo(batch.destDir).canonicalFilePath();
+                                if (!parent.isEmpty()) canonicalTarget = QDir(parent).filePath(batch.itemName);
+                            }
+                            if (!canonicalSource.isEmpty()) original = canonicalSource;
+                            if (!canonicalTarget.isEmpty()) target = canonicalTarget;
+                        }
+#ifdef Q_OS_WIN
+                        const auto sensitivity = local ? Qt::CaseInsensitive : Qt::CaseSensitive;
+#else
+                        const auto sensitivity = Qt::CaseSensitive;
+#endif
+                        if (target.compare(original, sensitivity) == 0 ||
+                            target.startsWith(original + '/', sensitivity) ||
+                            original.startsWith(target + '/', sensitivity)) {
+                            outcome.error = QStringLiteral("Cannot transfer between overlapping source and destination folders: %1").arg(root);
+                            return false;
+                        }
+                    }
+
+                    if (exists && conflict->load() == FolderConflictAction::Ask) {
+                        QMetaObject::invokeMethod(this, [this, id = batch.id, root, canReplace, cancelFlag]() {
+                            if (cancelFlag->load() || indexOfBatch(id) < 0) return;
+                            if (isSignalConnected(QMetaMethod::fromSignal(&TransferManager::folderConflictDetected)))
+                                emit folderConflictDetected(id, root, canReplace);
+                            else
+                                resolveFolderConflict(id, FolderConflictAction::Skip);
+                        }, Qt::QueuedConnection);
+                        while (conflict->load() == FolderConflictAction::Ask && !cancelFlag->load()) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        }
+                    }
+                    if (cancelFlag->load()) return false;
+                    if (exists && conflict->load() == FolderConflictAction::Skip) {
+                        outcome.skipped = true;
+                        return true;
+                    }
+                    if (exists && conflict->load() == FolderConflictAction::Replace) {
+                        if (!canReplace) {
+                            outcome.error = QStringLiteral("Folder replacement requires SFTP on the destination.");
+                            return false;
+                        }
+                        const auto backup = join(batch.destDir, QStringLiteral("xsync-backup-") +
+                                                 QUuid::createUuid().toString(QUuid::Id128));
+                        const bool moved = local ? LocalFileSystem::renamePath(root, backup, outcome.error)
+                                                 : remote.renamePath(root, backup, outcome.error, nullptr, false);
+                        if (!moved) {
+                            outcome.error = QStringLiteral("Could not back up the existing folder. Check %1 if the connection was interrupted. %2")
+                                                .arg(backup, outcome.error);
+                            return false;
+                        }
+                        outcome.backupPath = backup;
                     }
                 }
-            }
+
+                const auto mkdir = [&](const QString& path) {
+                    return local ? LocalFileSystem::mkdir(path, outcome.error)
+                                 : remote.mkdirRecursive(path, outcome.error, cancelFlag.get());
+                };
+                if (cancelFlag->load() || !mkdir(root)) return false;
+                for (const auto& sub : outcome.subdirs) {
+                    if (cancelFlag->load() || !mkdir(join(root, sub))) return false;
+                }
+                return true;
+            };
+            outcome.ok = prepare();
         }
 
         doneFlag->store(true, std::memory_order_release);
@@ -309,15 +442,23 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
             this,
             [this, batchId = batch.id, protoPref, r2rPolicy, cancelFlag, sharedOutcome]() {
                 cleanupFinishedScanners();
+                if (!sharedOutcome->backupPath.isEmpty()) {
+                    emit logMessage(QCoreApplication::translate("xsync", "Original folder saved as %1")
+                                        .arg(sharedOutcome->backupPath));
+                }
                 int bIdx = indexOfBatch(batchId);
                 if (bIdx < 0) return;  // Batch was removed while scanning
 
                 TransferBatch& b = batches_[static_cast<size_t>(bIdx)];
                 b.isScanning = false;
+                b.backupPath = sharedOutcome->backupPath;
+                if (!b.backupPath.isEmpty() && !b.targetPaneId.isEmpty())
+                    emit paneRefreshRequested(b.targetPaneId);
 
-                if (cancelFlag->load(std::memory_order_relaxed)) {
+                if (sharedOutcome->skipped || cancelFlag->load(std::memory_order_relaxed)) {
                     b.status = TransferStatus::Canceled;
-                    b.statusMessage = QCoreApplication::translate("xsync", "Canceled");
+                    b.statusMessage = sharedOutcome->skipped ? QCoreApplication::translate("xsync", "Skipped")
+                                                            : QCoreApplication::translate("xsync", "Canceled");
                     b.finishedAt = QDateTime::currentDateTime();
                     emit batchUpdated(b);
                     enforceHistoryBound();
