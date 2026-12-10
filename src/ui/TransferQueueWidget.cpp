@@ -228,6 +228,8 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
             if (!b->errorMessage.isEmpty()) {
                 tip += QCoreApplication::translate("xsync", "\nFirst error: %1").arg(b->errorMessage);
             }
+            if (!b->backupPath.isEmpty())
+                tip += QStringLiteral("\n") + QCoreApplication::translate("xsync", "Original folder saved as %1").arg(b->backupPath);
             return tip;
         }
         return {};

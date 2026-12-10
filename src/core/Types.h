@@ -206,6 +206,8 @@ enum class TransferStatus {
     Scanning = 7
 };
 
+enum class FolderConflictAction { Ask, Merge, Replace, Skip };
+
 struct TransferTask {
     uint64_t id = 0;
     uint64_t batchId = 0;     // 0 for standalone file; >0 if child of a directory TransferBatch
@@ -216,6 +218,7 @@ struct TransferTask {
     QString itemName;         // File or folder base name
     QString relativePath;     // Relative path inside directory batch (e.g. "sub/weights.bin")
     bool isDir = false;
+    FolderConflictAction folderConflict = FolderConflictAction::Merge;
     bool deleteSourceAfter = false;  // For Ctrl+X (Cut & Paste)
     uint64_t totalBytes = 0;
     uint64_t transferredBytes = 0;
@@ -241,8 +244,10 @@ struct TransferBatch {
     QString sourcePath;
     QString destDir;
     QString itemName;
+    QString backupPath;
     bool deleteSourceAfter = false;
     bool isScanning = true;
+    bool isCleaningBackup = false;
     int totalFiles = 0;
     int completedFiles = 0;
     int failedFiles = 0;

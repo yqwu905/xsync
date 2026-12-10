@@ -15,6 +15,7 @@
 #include <QJsonObject>
 #include <QMessageBox>
 #include <QPixmap>
+#include <QPushButton>
 #include <QStatusBar>
 #include <QSettings>
 #include <QTimer>
@@ -96,7 +97,7 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1 && std::strcmp(argv[1], "--mcp") == 0) {
         QCoreApplication app(argc, argv);
-        app.setApplicationVersion(QStringLiteral("1.0.8"));
+        app.setApplicationVersion(QStringLiteral("1.0.9"));
         return xsync::runMcpStdio();
     }
 
@@ -105,7 +106,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("xsync"));
     app.setOrganizationName(QStringLiteral("xsync"));
-    app.setApplicationVersion(QStringLiteral("1.0.8"));
+    app.setApplicationVersion(QStringLiteral("1.0.9"));
     xsync::ThemeManager::initialize(app);
 
     qRegisterMetaType<xsync::PathBookmark>("xsync::PathBookmark");
@@ -183,6 +184,53 @@ int main(int argc, char* argv[]) {
     xsync::MainWindow* firstWindow = factory(nullptr);
     if (app.arguments().contains(QStringLiteral("--enable-mcp")) && !mcp.listen())
         firstWindow->statusBar()->showMessage(mcp.errorString(), 10000);
+
+    QObject::connect(&transferMgr, &xsync::TransferManager::folderConflictDetected, &app,
+        [&transferMgr](uint64_t id, const QString& path, bool canReplace) {
+            using Action = xsync::FolderConflictAction;
+            auto* parent = QApplication::activeWindow();
+            if (!parent) {
+                for (auto* widget : QApplication::topLevelWidgets()) {
+                    if (qobject_cast<xsync::MainWindow*>(widget) && widget->isVisible()) {
+                        parent = widget;
+                        break;
+                    }
+                }
+            }
+            const auto tr = [](const char* source) { return QCoreApplication::translate("xsync", source); };
+            auto* prompt = new QMessageBox(QMessageBox::Question, tr("Folder already exists"), {},
+                                           QMessageBox::NoButton, parent);
+            prompt->setAttribute(Qt::WA_DeleteOnClose);
+            prompt->setTextFormat(Qt::PlainText);
+            const auto* batch = transferMgr.findBatch(id);
+            const auto destination = batch && batch->destEndpoint.isRemote()
+                ? batch->destEndpoint.session.displayAddress() + QStringLiteral(" · ") + path : path;
+            prompt->setText(tr("A folder already exists at %1.").arg(destination) + QStringLiteral("\n\n") +
+                            tr("Merge keeps destination-only files and may overwrite files with matching names. Replace temporarily keeps the original folder and removes it after the transfer succeeds."));
+            auto* merge = prompt->addButton(tr("Merge"), QMessageBox::AcceptRole);
+            auto* replace = canReplace ? prompt->addButton(tr("Replace"), QMessageBox::DestructiveRole)
+                                       : nullptr;
+            auto* skip = prompt->addButton(tr("Skip"), QMessageBox::RejectRole);
+            prompt->setDefaultButton(skip);
+            prompt->setEscapeButton(skip);
+            QObject::connect(prompt, &QMessageBox::finished, &transferMgr, [&transferMgr, prompt, merge, replace, id]() {
+                const auto* clicked = prompt->clickedButton();
+                const auto choice = clicked == merge ? Action::Merge :
+                                    replace && clicked == replace ? Action::Replace : Action::Skip;
+                transferMgr.resolveFolderConflict(id, choice);
+            });
+            QObject::connect(prompt, &QObject::destroyed, &transferMgr, [&transferMgr, id]() {
+                transferMgr.resolveFolderConflict(id, Action::Skip);
+            });
+            QObject::connect(&transferMgr, &xsync::TransferManager::batchUpdated, prompt,
+                             [prompt, id](const xsync::TransferBatch& batch) {
+                if (batch.id == id && !batch.isScanning) prompt->reject();
+            });
+            QObject::connect(&transferMgr, &xsync::TransferManager::batchRemoved, prompt,
+                             [prompt, id](uint64_t removed) { if (removed == id) prompt->reject(); });
+            prompt->open();
+            if (parent) QApplication::alert(parent, 5000);
+        });
 
     // Optional headless screenshot helper for automated visual verification
     for (int i = 1; i + 1 < argc; ++i) {

@@ -78,7 +78,8 @@ public:
     bool statPath(const QString& remotePath,
                   FileEntry& outEntry,
                   QString& errorOut,
-                  const std::atomic<bool>* cancelFlag = nullptr);
+                  const std::atomic<bool>* cancelFlag = nullptr,
+                  bool* missing = nullptr);
     bool mkdir(const QString& remotePath,
                uint32_t mode,
                QString& errorOut,

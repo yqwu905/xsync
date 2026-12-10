@@ -1000,19 +1000,26 @@ bool SshClient::listDirectory(const QString& remotePath,
 bool SshClient::statPath(const QString& remotePath,
                          FileEntry& outEntry,
                          QString& errorOut,
-                         const std::atomic<bool>* cancelFlag) {
+                         const std::atomic<bool>* cancelFlag,
+                         bool* missing) {
+    if (missing) *missing = false;
     const QString norm = normalizeRemotePath(remotePath);
     if (ensureSftp(errorOut, cancelFlag)) {
         const QByteArray p = norm.toUtf8();
         LIBSSH2_SFTP_ATTRIBUTES attrs{};
         int rc = 0;
-        while ((rc = libssh2_sftp_stat(sftp_, p.constData(), &attrs)) == LIBSSH2_ERROR_EAGAIN) {
+        while ((rc = libssh2_sftp_stat_ex(sftp_, p.constData(), static_cast<unsigned>(p.size()),
+                                            missing ? LIBSSH2_SFTP_LSTAT : LIBSSH2_SFTP_STAT, &attrs)) == LIBSSH2_ERROR_EAGAIN) {
             if (!waitSocket(100, cancelFlag)) {
                 errorOut = QStringLiteral("Timed out stating path");
                 return false;
             }
         }
         if (rc != 0) {
+            if (missing && rc == LIBSSH2_ERROR_SFTP_PROTOCOL) {
+                const auto status = libssh2_sftp_last_error(sftp_);
+                *missing = status == LIBSSH2_FX_NO_SUCH_FILE || status == LIBSSH2_FX_NO_SUCH_PATH;
+            }
             errorOut = lastSftpError(QStringLiteral("stat failed for %1").arg(norm));
             return false;
         }
@@ -1025,6 +1032,8 @@ bool SshClient::statPath(const QString& remotePath,
         outEntry.isSymlink = (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) && LIBSSH2_SFTP_S_ISLNK(attrs.permissions);
         return true;
     }
+
+    if (missing) return false;
 
     ExecResult r = execCommand(QStringLiteral("stat -c '%F|%s|%Y|%a' %1").arg(ShellUtils::shellQuotePosix(norm)),
                                cancelFlag, 5000);

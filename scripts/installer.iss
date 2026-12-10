@@ -1,6 +1,6 @@
 ; Inno Setup script for xsync Windows x64 Installer
 #define MyAppName "xsync"
-#define MyAppVersion "1.0.8"
+#define MyAppVersion "1.0.9"
 #define MyAppPublisher "xsync"
 #define MyAppExeName "xsync.exe"
 

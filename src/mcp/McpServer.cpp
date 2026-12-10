@@ -396,6 +396,7 @@ void McpServer::dispatch(QLocalSocket* socket, const QJsonObject& request) {
         status.insert("totalFiles", entry->totalFiles);
         status.insert("completedFiles", entry->completedFiles);
         status.insert("failedFiles", entry->failedFiles);
+        if (!entry->backupPath.isEmpty()) status.insert("backupPath", entry->backupPath);
     }
     if (name == QLatin1String("cancel_transfer")) {
         const auto state = status.value("status").toString();
@@ -438,6 +439,7 @@ void McpServer::confirmTransfer(QLocalSocket* socket, const QJsonObject& args) {
     task.destDir = upload ? remotePath : localPath;
     task.itemName = baseNameAnyPath(task.sourcePath);
     task.isDir = kind == QLatin1String("directory");
+    task.folderConflict = FolderConflictAction::Ask;
     task.protocolPreference = profile->protocolPreference;
     if (task.itemName.isEmpty() || task.sourcePath == QLatin1String("/") ||
         (upload && QDir(task.sourcePath).isRoot())) {

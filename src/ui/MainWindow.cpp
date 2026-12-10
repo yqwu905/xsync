@@ -639,6 +639,7 @@ void MainWindow::enqueueEntriesTransfer(const EndpointSpec& srcEp,
         task.destDir = dstDir;
         task.itemName = e.name;
         task.isDir = e.isDir;
+        task.folderConflict = FolderConflictAction::Ask;
         task.totalBytes = e.size;
         task.deleteSourceAfter = isCut;
         task.targetPaneId = destPane->paneId();
@@ -798,7 +799,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.8</h3>"
+            "<h3>xsync 1.0.9</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"
