@@ -102,7 +102,10 @@ private slots:
             file.close();
             manager.enqueueTask(folder);
         }
-        QTRY_COMPARE(manager.queuedCount(), 13);
+        QTRY_COMPARE(manager.activeCount(), 0);
+        for (const auto& b : manager.batches())
+            QVERIFY2(b.status == TransferStatus::Queued, qPrintable(b.statusMessage));
+        QCOMPARE(manager.queuedCount(), 13);
         manager.cancelAll();
         QCOMPARE(manager.batches().size(), size_t(10));
         QCOMPARE(manager.tasks().size(), size_t(10));

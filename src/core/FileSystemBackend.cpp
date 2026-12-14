@@ -214,11 +214,14 @@ bool LocalFileSystem::listDirectory(const QString& dirPath,
 
 bool LocalFileSystem::mkdir(const QString& dirPath, QString& errorOut) {
     QDir d;
-    if (!d.mkpath(dirPath)) {
-        errorOut = QStringLiteral("Failed to create directory: %1").arg(dirPath);
-        return false;
-    }
-    return true;
+    if (d.mkpath(dirPath)) return true;
+#ifdef _WIN32
+    // Qt 6.8 can fail recursive creation when another scan creates a common
+    // parent between CreateDirectoryW calls. Retry the leaf with that parent.
+    if (QFileInfo(dirPath).dir().exists() && d.mkpath(dirPath)) return true;
+#endif
+    errorOut = QStringLiteral("Failed to create directory: %1").arg(dirPath);
+    return false;
 }
 
 bool LocalFileSystem::renamePath(const QString& oldPath, const QString& newPath, QString& errorOut) {
