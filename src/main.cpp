@@ -9,6 +9,9 @@
 #include "ui/UpdateDialog.h"
 
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFileInfo>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -28,6 +31,39 @@
 #endif
 
 namespace {
+
+#ifdef Q_OS_WIN
+// Only desktop instances retain a job handle. Windows closes the last handle
+// even after a crash, including when a bridge is blocked reading agent stdin.
+QString bridgeJobName() {
+    const auto executable = QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath();
+    const auto identity = QDir::homePath() + '\n' + executable;
+    const auto key = QCryptographicHash::hash(identity.toCaseFolded().toUtf8(), QCryptographicHash::Sha256);
+    return QStringLiteral("Local\\xsync-mcp-") + QString::fromLatin1(key.toHex());
+}
+
+HANDLE createBridgeJob() {
+    const auto name = bridgeJobName().toStdWString();
+    HANDLE job = CreateJobObjectW(nullptr, name.c_str());
+    if (!job) return nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseHandle(job);
+        return nullptr;
+    }
+    return job;
+}
+
+bool joinBridgeJob() {
+    const auto name = bridgeJobName().toStdWString();
+    HANDLE job = OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, FALSE, name.c_str());
+    if (!job) return false;
+    const bool joined = AssignProcessToJobObject(job, GetCurrentProcess()) != FALSE;
+    CloseHandle(job);
+    return joined;
+}
+#endif
 
 class ChineseTranslator final : public QTranslator {
 public:
@@ -97,6 +133,12 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && std::strcmp(argv[1], "--mcp") == 0) {
         QCoreApplication app(argc, argv);
         app.setApplicationVersion(QStringLiteral("1.0.11"));
+#ifdef Q_OS_WIN
+        if (!joinBridgeJob()) {
+            std::fputs("Start the matching xsync desktop before connecting the MCP client.\n", stderr);
+            return 1;
+        }
+#endif
         return xsync::runMcpStdio();
     }
 
@@ -106,6 +148,9 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("xsync"));
     app.setOrganizationName(QStringLiteral("xsync"));
     app.setApplicationVersion(QStringLiteral("1.0.11"));
+#ifdef Q_OS_WIN
+    HANDLE bridgeJob = createBridgeJob();
+#endif
     xsync::ThemeManager::initialize(app);
 
     qRegisterMetaType<xsync::PathBookmark>("xsync::PathBookmark");
@@ -236,6 +281,9 @@ int main(int argc, char* argv[]) {
 
     const int rc = app.exec();
     mcp.stop();
+#ifdef Q_OS_WIN
+    if (bridgeJob) CloseHandle(bridgeJob);
+#endif
     if (transferMgr.hasUnfinishedTransfers()) pendingUpdate.reset();
     transferMgr.shutdown();
     if (pendingUpdate && !pendingUpdate->startInstaller()) {
