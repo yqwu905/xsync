@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 #include <QTreeView>
 #include <QtTest/QtTest>
+#include <memory>
 
 using namespace xsync;
 
@@ -82,6 +83,92 @@ private slots:
         QVERIFY2(mgr.tasks().size() <= 50,
                  qPrintable(QStringLiteral("Expected <= 50 bounded history tasks, got %1")
                                 .arg(mgr.tasks().size())));
+    }
+
+    void testCancelAllWhileEvictingBatches() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        TransferManager manager;
+        manager.setPaused(true);
+        manager.setMaxHistorySize(10);
+        for (int i = 0; i < 13; ++i) {
+            TransferTask folder;
+            folder.isDir = true;
+            folder.sourcePath = root.filePath(QString::number(i));
+            folder.destDir = root.filePath("out");
+            QVERIFY(QDir().mkpath(folder.sourcePath));
+            QFile file(folder.sourcePath + "/file");
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.close();
+            manager.enqueueTask(folder);
+        }
+        QTRY_COMPARE(manager.queuedCount(), 13);
+        manager.cancelAll();
+        QCOMPARE(manager.batches().size(), size_t(10));
+        QCOMPARE(manager.tasks().size(), size_t(10));
+        for (const auto& b : manager.batches()) QCOMPARE(b.status, TransferStatus::Canceled);
+        manager.clearFinished();
+        QVERIFY(manager.tasks().empty() && manager.batches().empty());
+    }
+
+    void testQueueWindowsShareManagerData() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir root(temp.path());
+        QVERIFY(root.mkdir("folder"));
+        for (int i = 0; i < 3; ++i) {
+            QFile file(root.filePath(QStringLiteral("folder/file-%1").arg(i)));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+
+        auto manager = std::make_unique<TransferManager>();
+        manager->setPaused(true);
+        TransferQueueModel first(manager.get());
+        TransferTask task;
+        task.sourcePath = root.filePath("folder");
+        task.destDir = root.filePath("destination");
+        task.isDir = true;
+        const auto batch = manager->enqueueTask(task);
+        QTRY_COMPARE(first.rowCount(first.index(0, 0)), 3);
+        TransferQueueModel second(manager.get());
+        const auto firstId = manager->tasks()[0].id;
+        const auto nextId = manager->tasks()[1].id;
+        const QPersistentModelIndex child(first.index(1, 0, first.index(0, 0)));
+        for (auto* model : {&first, &second}) {
+            const auto parent = model->index(0, 0);
+            QCOMPARE(model->batchForIndex(parent), manager->findBatch(batch));
+            QCOMPARE(model->taskForIndex(model->index(1, 0, parent)), manager->findTask(nextId));
+        }
+
+        manager->removeTask(firstId);
+        QVERIFY(child.isValid());
+        QCOMPARE(child.row(), 0);
+        QCOMPARE(first.idForIndex(child), nextId);
+        manager->pauseTask(nextId);
+        TransferQueueFilterProxy paused;
+        paused.setSourceModel(&second);
+        paused.setFilterMode(TransferQueueFilterProxy::FilterPaused);
+        QCOMPARE(paused.rowCount(), 1);
+        QCOMPARE(paused.rowCount(paused.index(0, 0)), 1);
+        QCOMPARE(child.data(TransferQueueModel::RoleStatusInt).toInt(), int(TransferStatus::Paused));
+
+        QSignalSpy removed(&first, &QAbstractItemModel::rowsRemoved);
+        manager->removeBatch(batch);
+        QCOMPARE(removed.count(), 1);
+        QVERIFY(!child.isValid());
+        QCOMPARE(first.rowCount(), 0);
+        QCOMPARE(second.rowCount(), 0);
+        QCOMPARE(paused.rowCount(), 0);
+
+        task.isDir = false;
+        task.sourcePath = root.filePath("folder/file-0");
+        const auto file = manager->enqueueTask(task);
+        const QPersistentModelIndex standalone(second.index(0, 0));
+        QCOMPARE(second.taskForIndex(standalone), manager->findTask(file));
+        manager.reset();
+        QVERIFY(!standalone.isValid());
+        QCOMPARE(first.rowCount(), 0);
+        QCOMPARE(second.rowCount(), 0);
     }
 
     void testClearLargeFinishedBatchPreservesActiveRows() {

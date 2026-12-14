@@ -87,7 +87,7 @@ signals:
 
     void taskAdded(const xsync::TransferTask& task);
     void taskUpdated(const xsync::TransferTask& task);
-    void taskRemoved(uint64_t taskId);
+    void taskRemoved(uint64_t taskId, uint64_t batchId);
 
     // Removing a finished batch also removes all of its children.
     void finishedEntriesRemoved(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds);
@@ -130,6 +130,9 @@ private:
     void cleanupFinishedScanners();
     void finishFolderReplacement(TransferBatch& batch, bool allowSourceDelete);
     void recomputeBatchStats(uint64_t batchId, bool allowSourceDelete = false);
+    struct TaskProgress;
+    void publishWorkerUpdate(const TransferTask& task, const TaskProgress& before);
+    void refreshBatchStatus(TransferBatch& batch, bool allowSourceDelete);
     void enforceHistoryBound();
     void removeFinishedEntries(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds);
 
@@ -148,6 +151,7 @@ private:
 
     std::vector<TransferBatch> batches_;
     std::vector<TransferTask> tasks_;
+    size_t nextQueued_ = 0;  // Earliest possible queued index. Rewind on erase, retry or resume.
     QHash<uint64_t, bool> batchPausedByUser_;
     QHash<uint64_t, bool> batchHadManualRemoval_;
 

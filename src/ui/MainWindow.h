@@ -15,7 +15,6 @@ class QLineEdit;
 class QPlainTextEdit;
 class QSpinBox;
 class QSplitter;
-class QTimer;
 
 namespace xsync {
 
@@ -78,6 +77,7 @@ private:
     void onTransferSelectedClicked();
     void onTrimMemory();
     void updateStatusStats();
+    void updateRamStatus();
     void showAboutDialog();
 
     SessionStore* sessionStore_ = nullptr;
@@ -105,7 +105,6 @@ private:
     QLabel* selectionStatusLabel_ = nullptr;
     QLabel* transferStatusLabel_ = nullptr;
     QLabel* ramStatusLabel_ = nullptr;
-    QTimer* ramTimer_ = nullptr;
 };
 
 }  // namespace xsync

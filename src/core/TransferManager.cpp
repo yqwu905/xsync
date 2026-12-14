@@ -119,18 +119,17 @@ bool TransferManager::isBatchTerminal(const TransferBatch& b) {
     return isTaskTerminal(b.status);
 }
 
+// Both vectors are appended in increasing ID order. Erasing entries preserves that order.
 int TransferManager::indexOfTask(uint64_t taskId) const {
-    for (size_t i = 0; i < tasks_.size(); ++i) {
-        if (tasks_[i].id == taskId) return static_cast<int>(i);
-    }
-    return -1;
+    const auto it = std::lower_bound(tasks_.begin(), tasks_.end(), taskId,
+                                     [](const TransferTask& task, uint64_t id) { return task.id < id; });
+    return it != tasks_.end() && it->id == taskId ? static_cast<int>(it - tasks_.begin()) : -1;
 }
 
 int TransferManager::indexOfBatch(uint64_t batchId) const {
-    for (size_t i = 0; i < batches_.size(); ++i) {
-        if (batches_[i].id == batchId) return static_cast<int>(i);
-    }
-    return -1;
+    const auto it = std::lower_bound(batches_.begin(), batches_.end(), batchId,
+                                     [](const TransferBatch& batch, uint64_t id) { return batch.id < id; });
+    return it != batches_.end() && it->id == batchId ? static_cast<int>(it - batches_.begin()) : -1;
 }
 
 const TransferBatch* TransferManager::findBatch(uint64_t batchId) const {
@@ -177,6 +176,10 @@ uint64_t TransferManager::enqueueTask(TransferTask task) {
     if (task.itemName.isEmpty()) {
         task.itemName = baseNameAnyPath(task.sourcePath);
     }
+    // Bookmarks belong to the session editor. Copying them into every file job
+    // makes the queue grow with the product of file count and bookmark count.
+    task.sourceEndpoint.session.bookmarks = std::vector<PathBookmark>{};
+    task.destEndpoint.session.bookmarks = std::vector<PathBookmark>{};
     if (task.isDir) {
         return enqueueDirectoryBatch(std::move(task));
     }
@@ -504,13 +507,13 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                                             : joinRemotePath(b.destDir, b.itemName);
 
                 tasks_.reserve(tasks_.size() + sharedOutcome->files.size());
-                for (const ScannedFile& sf : sharedOutcome->files) {
+                for (ScannedFile& sf : sharedOutcome->files) {
                     TransferTask child;
                     child.id = nextTaskId_++;
                     child.batchId = batchId;
                     child.sourceEndpoint = b.sourceEndpoint;
                     child.destEndpoint = b.destEndpoint;
-                    child.sourcePath = sf.sourcePath;
+                    child.sourcePath = std::move(sf.sourcePath);
                     if (sf.relParentDir.isEmpty()) {
                         child.destDir = dstRoot;
                     } else {
@@ -518,8 +521,8 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                                             ? LocalFileSystem::joinPath(dstRoot, sf.relParentDir)
                                             : joinRemotePath(dstRoot, sf.relParentDir);
                     }
-                    child.itemName = sf.itemName;
-                    child.relativePath = sf.relativePath;
+                    child.itemName = std::move(sf.itemName);
+                    child.relativePath = std::move(sf.relativePath);
                     child.isDir = false;
                     child.deleteSourceAfter = false;  // Handled at batch completion only if 100% succeeded
                     child.totalBytes = sf.size;
@@ -529,8 +532,8 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                     child.statusMessage = transferStatusToString(child.status);
                     child.createdAt = QDateTime::currentDateTime();
 
-                    tasks_.push_back(child);
-                    emit taskAdded(child);
+                    tasks_.push_back(std::move(child));
+                    emit taskAdded(tasks_.back());
                 }
 
                 emit logMessage(QStringLiteral("[Folder #%1] Expanded '%2': %3 files (%4)")
@@ -627,7 +630,6 @@ void TransferManager::recomputeBatchStats(uint64_t batchId, bool allowSourceDele
     int paused = 0;
     int canceled = 0;
     int active = 0;
-    int queued = 0;
     uint64_t totalBytes = 0;
     uint64_t xferBytes = 0;
     double speed = 0.0;
@@ -662,9 +664,6 @@ void TransferManager::recomputeBatchStats(uint64_t batchId, bool allowSourceDele
                 speed += t.speedBytesPerSec;
                 lastActiveProto = t.activeProtocol;
                 break;
-            case TransferStatus::Queued:
-                ++queued;
-                break;
             default:
                 break;
         }
@@ -681,7 +680,66 @@ void TransferManager::recomputeBatchStats(uint64_t batchId, bool allowSourceDele
     b.speedBytesPerSec = speed;
     b.activeProtocol = lastActiveProto;
     b.errorMessage = firstErr;
+    refreshBatchStatus(b, allowSourceDelete);
+}
 
+// Only the worker hot path needs a delta. Scans, user edits and failures rebuild
+// the aggregate from the queue, including the first error in display order.
+struct TransferManager::TaskProgress {
+    explicit TaskProgress(const TransferTask& t)
+        : status(t.status), total(t.totalBytes), bytes(t.transferredBytes), speed(t.speedBytesPerSec) {}
+    TransferStatus status;
+    uint64_t total;
+    uint64_t bytes;
+    double speed;
+};
+
+void TransferManager::publishWorkerUpdate(const TransferTask& task, const TaskProgress& before) {
+    const auto batchId = task.batchId;
+    const bool completed = task.status == TransferStatus::Completed;
+    const bool rebuild = task.status == TransferStatus::Failed || task.status == TransferStatus::Canceled ||
+                         task.status == TransferStatus::Paused;
+    const int idx = batchId ? indexOfBatch(batchId) : -1;
+    if (idx >= 0 && !rebuild) {
+        TransferBatch& b = batches_[static_cast<size_t>(idx)];
+        if (before.status == TransferStatus::Queued) ++b.activeFiles;
+        if (completed) {
+            --b.activeFiles;
+            ++b.completedFiles;
+        }
+        b.totalBytes = b.totalBytes - before.total + task.totalBytes;
+        b.transferredBytes = b.transferredBytes - before.bytes + task.transferredBytes;
+        b.speedBytesPerSec = b.activeFiles
+                                 ? std::max(0.0, b.speedBytesPerSec - before.speed + task.speedBytesPerSec)
+                                 : 0.0;
+        b.activeProtocol = task.activeProtocol;
+    }
+
+    // A synchronous slot can pause a sibling (rebuilding these counters) or
+    // remove the whole batch. Apply the delta first and look up the row again.
+    emit taskUpdated(task);
+    if (idx < 0) return;
+    if (rebuild) {
+        recomputeBatchStats(batchId);
+        return;
+    }
+    const int current = indexOfBatch(batchId);
+    if (current < 0) return;
+    auto& batch = batches_[static_cast<size_t>(current)];
+    if (!batch.isScanning && !batch.isCleaningBackup) refreshBatchStatus(batch, completed);
+}
+
+void TransferManager::refreshBatchStatus(TransferBatch& b, bool allowSourceDelete) {
+    const auto batchId = b.id;
+    const int total = b.totalFiles;
+    const int completed = b.completedFiles;
+    const int failed = b.failedFiles;
+    const int paused = b.pausedFiles;
+    const int canceled = b.canceledFiles;
+    const int active = b.activeFiles;
+    const int queued = total - completed - failed - paused - canceled - active;
+    const auto totalBytes = b.totalBytes;
+    const auto xferBytes = b.transferredBytes;
     if (totalBytes > 0) {
         b.progressPercent = static_cast<int>(std::min<uint64_t>(100, (xferBytes * 100) / totalBytes));
     } else if (total > 0) {
@@ -780,6 +838,7 @@ void TransferManager::resumeTask(uint64_t taskId) {
     TransferTask& t = tasks_[static_cast<size_t>(idx)];
     if (t.status != TransferStatus::Paused) return;
 
+    nextQueued_ = std::min(nextQueued_, static_cast<size_t>(idx));
     t.status = TransferStatus::Queued;
     t.statusMessage = QCoreApplication::translate("xsync", "Queued");
     emit taskUpdated(t);
@@ -826,7 +885,8 @@ void TransferManager::removeTask(uint64_t taskId) {
 
     const uint64_t batchId = tasks_[static_cast<size_t>(idx)].batchId;
     tasks_.erase(tasks_.begin() + idx);
-    emit taskRemoved(taskId);
+    nextQueued_ = std::min(nextQueued_, static_cast<size_t>(idx));
+    emit taskRemoved(taskId, batchId);
 
     if (batchId > 0) {
         batchHadManualRemoval_.insert(batchId, true);
@@ -857,6 +917,7 @@ void TransferManager::retryTask(uint64_t taskId) {
     TransferTask& t = tasks_[static_cast<size_t>(idx)];
     if (t.status != TransferStatus::Failed && t.status != TransferStatus::Canceled) return;
 
+    nextQueued_ = std::min(nextQueued_, static_cast<size_t>(idx));
     t.status = TransferStatus::Queued;
     t.progressPercent = 0;
     t.transferredBytes = 0;
@@ -917,25 +978,24 @@ void TransferManager::cancelBatch(uint64_t batchId) {
 }
 
 void TransferManager::removeBatch(uint64_t batchId) {
+    if (!batchId) return;
     for (auto& sw : scanWorkers_) {
         if (sw.batchId == batchId && sw.cancelFlag) {
             sw.cancelFlag->store(true, std::memory_order_relaxed);
         }
     }
-    // Cancel all running children & remove them
-    for (auto it = tasks_.begin(); it != tasks_.end();) {
-        if (it->batchId == batchId) {
-            const uint64_t id = it->id;
-            if (runningControls_.contains(id)) {
-                if (runningControls_[id].pauseFlag) runningControls_[id].pauseFlag->store(false, std::memory_order_relaxed);
-                if (runningControls_[id].cancelFlag) runningControls_[id].cancelFlag->store(true, std::memory_order_relaxed);
-            }
-            it = tasks_.erase(it);
-            emit taskRemoved(id);
-        } else {
-            ++it;
+    // Removing the parent row removes all of its children in every window.
+    tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const TransferTask& task) {
+        if (task.batchId != batchId) return false;
+        const auto ctrl = runningControls_.constFind(task.id);
+        if (ctrl != runningControls_.cend()) {
+            ctrl->pauseFlag->store(false, std::memory_order_relaxed);
+            ctrl->cancelFlag->store(true, std::memory_order_relaxed);
         }
-    }
+        return true;
+    }), tasks_.end());
+    nextQueued_ = 0;
+    if (tasks_.capacity() > 1024 && tasks_.size() < 128) tasks_.shrink_to_fit();
     int bIdx = indexOfBatch(batchId);
     if (bIdx >= 0) {
         batches_.erase(batches_.begin() + bIdx);
@@ -973,9 +1033,12 @@ void TransferManager::cancelAll() {
             emit taskUpdated(t);
         }
     }
-    for (const TransferBatch& b : batches_) {
-        recomputeBatchStats(b.id);
+    // A terminal transition can evict an older batch and invalidate iterators.
+    std::vector<uint64_t> ids;
+    for (const auto& b : batches_) {
+        if (!isBatchTerminal(b)) ids.push_back(b.id);
     }
+    for (const auto id : ids) recomputeBatchStats(id);
     enforceHistoryBound();
     emit queueStatsChanged();
 }
@@ -1008,6 +1071,7 @@ void TransferManager::removeFinishedEntries(const QSet<uint64_t>& taskIds, const
     tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const TransferTask& task) {
         return task.batchId == 0 ? taskIds.contains(task.id) : batchIds.contains(task.batchId);
     }), tasks_.end());
+    nextQueued_ = 0;
     if (tasks_.capacity() > 1024 && tasks_.size() < 128) tasks_.shrink_to_fit();
 
     if (!batchIds.isEmpty()) {
@@ -1144,16 +1208,12 @@ void TransferManager::scheduleNext() {
     if (paused_ || shuttingDown_.load(std::memory_order_acquire)) return;
 
     while (inFlightCount_ < maxConcurrent_) {
-        int nextIdx = -1;
-        for (size_t i = 0; i < tasks_.size(); ++i) {
-            if (tasks_[i].status == TransferStatus::Queued) {
-                nextIdx = static_cast<int>(i);
-                break;
-            }
-        }
-        if (nextIdx < 0) break;
+        while (nextQueued_ < tasks_.size() && tasks_[nextQueued_].status != TransferStatus::Queued)
+            ++nextQueued_;
+        if (nextQueued_ == tasks_.size()) break;
 
-        TransferTask& t = tasks_[static_cast<size_t>(nextIdx)];
+        TransferTask& t = tasks_[nextQueued_++];
+        const TaskProgress before(t);
         t.status = TransferStatus::Negotiating;
         t.statusMessage = QCoreApplication::translate("xsync", "Starting...");
         t.errorMessage.clear();
@@ -1165,8 +1225,7 @@ void TransferManager::scheduleNext() {
         runningControls_.insert(taskCopy.id, ctrl);
         ++inFlightCount_;
 
-        emit taskUpdated(taskCopy);
-        if (taskCopy.batchId > 0) recomputeBatchStats(taskCopy.batchId);
+        publishWorkerUpdate(taskCopy, before);
         emit queueStatsChanged();
 
         {
@@ -1211,8 +1270,13 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
         }
 
         if (!hasJob) {
-            // Idle for 3s -> exit thread & release cached SSH connections immediately
-            break;
+            // Closing a nonblocking SSH session can take a round trip. A job
+            // queued during teardown still counts this worker towards capacity.
+            sessionCache.clear();
+            std::lock_guard<std::mutex> lock(workMutex_);
+            if (!readyQueue_.empty()) continue;
+            exitedFlag->store(true, std::memory_order_release);
+            return;
         }
 
         TransferTask& taskCopy = job.task;
@@ -1232,40 +1296,40 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
             return c;
         };
 
-        cb.onState = [this, id = taskCopy.id, bid = taskCopy.batchId](
+        cb.onState = [this, id = taskCopy.id](
                          TransferStatus st, TransferProtocol proto, const QString& msg) {
             if (shuttingDown_.load(std::memory_order_acquire)) return;
             QMetaObject::invokeMethod(
                 this,
-                [this, id, bid, st, proto, msg]() {
+                [this, id, st, proto, msg]() {
                     int i = indexOfTask(id);
                     if (i < 0) return;
                     TransferTask& t = tasks_[static_cast<size_t>(i)];
+                    const TaskProgress before(t);
                     t.status = st;
                     t.activeProtocol = proto;
                     t.statusMessage = msg;
-                    emit taskUpdated(t);
-                    if (bid > 0) recomputeBatchStats(bid);
+                    publishWorkerUpdate(t, before);
                     emit queueStatsChanged();
                 },
                 Qt::QueuedConnection);
         };
 
-        cb.onProgress = [this, id = taskCopy.id, bid = taskCopy.batchId](
+        cb.onProgress = [this, id = taskCopy.id](
                             uint64_t transferred, uint64_t total, int pct, double speed) {
             if (shuttingDown_.load(std::memory_order_acquire)) return;
             QMetaObject::invokeMethod(
                 this,
-                [this, id, bid, transferred, total, pct, speed]() {
+                [this, id, transferred, total, pct, speed]() {
                     int i = indexOfTask(id);
                     if (i < 0) return;
                     TransferTask& t = tasks_[static_cast<size_t>(i)];
+                    const TaskProgress before(t);
                     t.transferredBytes = transferred;
                     t.totalBytes = total;
                     t.progressPercent = pct;
                     t.speedBytesPerSec = speed;
-                    emit taskUpdated(t);
-                    if (bid > 0) recomputeBatchStats(bid);
+                    publishWorkerUpdate(t, before);
                     emit queueStatsChanged();
                 },
                 Qt::QueuedConnection);
@@ -1281,6 +1345,8 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
         const bool ok = TransferWorker::execute(taskCopy, *cancelFlag, cb, err, &sessionCache);
         const bool paused = pauseFlag->load(std::memory_order_relaxed);
         const bool canceled = cancelFlag->load(std::memory_order_relaxed);
+        // A canceled nonblocking operation can leave a pending protocol request.
+        if (canceled) sessionCache.clear();
         const TransferProtocol finalProto = taskCopy.activeProtocol;
         const QString targetPaneId = taskCopy.targetPaneId;
         const uint64_t batchId = taskCopy.batchId;
@@ -1296,6 +1362,7 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
                 int i = indexOfTask(id);
                 if (i >= 0) {
                     TransferTask& t = tasks_[static_cast<size_t>(i)];
+                    const TaskProgress before(t);
                     t.activeProtocol = finalProto;
                     t.speedBytesPerSec = 0.0;
                     if (ok) {
@@ -1333,12 +1400,10 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
                                             .arg(t.id)
                                             .arg(t.relativePath.isEmpty() ? t.itemName : t.relativePath, err));
                     }
-                    emit taskUpdated(t);
+                    publishWorkerUpdate(t, before);
                 }
 
-                if (batchId > 0) {
-                    recomputeBatchStats(batchId, true);
-                } else {
+                if (batchId == 0) {
                     if (ok && !targetPaneId.isEmpty()) {
                         emit paneRefreshRequested(targetPaneId);
                     }

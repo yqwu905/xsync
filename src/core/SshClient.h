@@ -103,7 +103,7 @@ public:
                    QString& errorOut,
                    const std::atomic<bool>* cancelFlag = nullptr);
 
-    // Local <-> Remote streaming transfers using fixed 256 KiB buffer (zero whole-file buffering)
+    // Local <-> Remote streaming transfers using up to 256 KiB per buffer (zero whole-file buffering)
     bool uploadFileSftp(const QString& localPath,
                         const QString& remotePath,
                         const ProgressCallback& progressCb,
@@ -128,7 +128,7 @@ public:
 
     // Remote A -> Remote B bounded-memory streaming relay (zero local disk temp files).
     // Reads chunks directly from `srcClient` and writes directly into `dstClient` using a
-    // single reusable 256 KiB buffer. Supports SFTP->SFTP, SFTP->SCP, SCP->SFTP, SCP->SCP.
+    // single reusable buffer (up to 256 KiB). Supports SFTP->SFTP, SFTP->SCP, SCP->SFTP, SCP->SCP.
     static bool relayFileStream(SshClient& srcClient,
                                 const QString& srcRemotePath,
                                 bool srcUseSftp,
@@ -140,8 +140,11 @@ public:
                                 QString& errorOut);
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct SftpHandleGuard;
+    struct ChannelGuard;
+    template<class Close>
+    int finishClose(Close close);
+    bool socketAborted_ = false;
 
     bool connectRaw(const QString& host,
                     uint16_t port,

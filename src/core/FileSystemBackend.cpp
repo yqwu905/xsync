@@ -1,5 +1,6 @@
 #include "core/FileSystemBackend.h"
 
+#include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QDirIterator>
@@ -9,9 +10,42 @@
 #endif
 #include <QFileInfo>
 #include <QUrl>
+#include <algorithm>
 #include <memory>
 
 namespace xsync {
+
+#ifdef _WIN32
+namespace {
+
+QString extendedWindowsPath(const QString& path) {
+    QString native = QDir::toNativeSeparators(path);
+    if (native.startsWith(QLatin1String("\\\\?\\")) || native.startsWith(QLatin1String("\\\\.\\")))
+        return native;
+    if (native.startsWith(QLatin1String("\\\\")))
+        return QStringLiteral("\\\\?\\UNC\\") + native.mid(2);
+    if (native.size() >= 3 && native.at(1) == QLatin1Char(':') && native.at(2) == QLatin1Char('\\'))
+        native.prepend(QStringLiteral("\\\\?\\"));
+    return native;
+}
+
+struct CopyProgress {
+    const std::function<void(uint64_t, uint64_t)>& callback;
+    const std::atomic<bool>* cancel;
+};
+
+DWORD CALLBACK reportCopyProgress(LARGE_INTEGER total, LARGE_INTEGER copied,
+                                  LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD,
+                                  HANDLE, HANDLE, LPVOID context) {
+    const auto& progress = *static_cast<const CopyProgress*>(context);
+    if (progress.callback) progress.callback(copied.QuadPart, total.QuadPart);
+    // PROGRESS_CANCEL asks Windows to remove the partially copied destination.
+    return progress.cancel && progress.cancel->load(std::memory_order_relaxed)
+               ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
+
+}  // namespace
+#endif
 
 QString LocalFileSystem::defaultHomePath() {
     QString home = QDir::homePath();
@@ -94,12 +128,7 @@ bool LocalFileSystem::listDirectory(const QString& dirPath,
 
     // FindFirstFileEx returns metadata with the names and asks SMB for a larger batch.
     // The extended path form also supports UNC paths and files beyond MAX_PATH.
-    QString native = QDir::toNativeSeparators(norm);
-    if (native.startsWith(QLatin1String("\\\\"))) {
-        native = QStringLiteral("\\\\?\\UNC\\") + native.mid(2);
-    } else if (native.size() >= 3 && native.at(1) == QLatin1Char(':')) {
-        native.prepend(QStringLiteral("\\\\?\\"));
-    }
+    const QString native = extendedWindowsPath(norm);
     const QString prefix = native.endsWith(QLatin1Char('\\')) ? native : native + QLatin1Char('\\');
     const QString pattern = prefix + QLatin1Char('*');
     WIN32_FIND_DATAW data{};
@@ -233,13 +262,43 @@ bool LocalFileSystem::copyFileStreaming(const QString& srcFile,
 
     QFileInfo dfi(dstFile);
     QDir().mkpath(dfi.absolutePath());
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        errorOut = QStringLiteral("Canceled");
+        return false;
+    }
+
+#ifdef _WIN32
+    // Let Windows offload large copies to the filesystem or SMB server where supported.
+    // Keep the streaming overwrite path for existing files. A target created after
+    // the existence check must not be overwritten by the native operation.
+    if (total > kTransferBufferSize && !dfi.exists()) {
+        const QString src = extendedWindowsPath(QFileInfo(in).absoluteFilePath());
+        const QString dst = extendedWindowsPath(dfi.absoluteFilePath());
+        in.close();
+        CopyProgress progress{progressCb, cancelFlag};
+        if (!CopyFileExW(reinterpret_cast<LPCWSTR>(src.utf16()), reinterpret_cast<LPCWSTR>(dst.utf16()),
+                         reportCopyProgress, &progress, nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
+            const DWORD error = GetLastError();
+            errorOut = error == ERROR_REQUEST_ABORTED
+                           ? QStringLiteral("Canceled")
+                           : QStringLiteral("Cannot copy '%1' to '%2' (Windows error %3)")
+                                 .arg(srcFile, dstFile).arg(error);
+            return false;
+        }
+        if (progressCb) progressCb(total, total);
+        return true;
+    }
+#endif
+
     QFile out(dstFile);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         errorOut = QStringLiteral("Cannot open destination '%1': %2").arg(dstFile, out.errorString());
         return false;
     }
 
-    std::vector<char> buffer(kTransferBufferSize);
+    // A reported size of zero can also mean a stream of unknown length.
+    const auto capacity = total ? std::min<uint64_t>(total, kTransferBufferSize) : 4096;
+    QByteArray buffer(static_cast<qsizetype>(capacity), Qt::Uninitialized);
     uint64_t copied = 0;
     while (true) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
@@ -261,7 +320,10 @@ bool LocalFileSystem::copyFileStreaming(const QString& srcFile,
         copied += static_cast<uint64_t>(n);
         if (progressCb) progressCb(copied, total);
     }
-    out.flush();
+    if (!out.flush()) {
+        errorOut = QStringLiteral("Write failed: %1").arg(out.errorString());
+        return false;
+    }
     out.setPermissions(in.permissions());
     if (progressCb) progressCb(total, total);
     return true;

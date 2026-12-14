@@ -10,8 +10,7 @@
 
 namespace xsync {
 
-// Fixed streaming chunk size (256 KiB): large enough to saturate libssh2 SFTP
-// pipelining while keeping per-transfer RAM strictly bounded and flat.
+// Upper bound for each application-level streaming buffer, including relays.
 inline constexpr size_t kTransferBufferSize = 256 * 1024;
 inline constexpr int kMaxFinishedTransferHistory = 500;
 inline constexpr int kMaxLogLines = 1000;

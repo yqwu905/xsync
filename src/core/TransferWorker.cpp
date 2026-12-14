@@ -121,12 +121,11 @@ QString uniqueLocalCopyTarget(const QString& destDir, const QString& name) {
     return cand;
 }
 
-uint64_t computeLocalSize(const QString& path, const std::atomic<bool>& cancelFlag) {
-    QFileInfo fi(path);
+uint64_t computeLocalSize(const QFileInfo& fi, const std::atomic<bool>& cancelFlag) {
     if (!fi.exists()) return 0;
     if (!fi.isDir()) return static_cast<uint64_t>(std::max<qint64>(0, fi.size()));
     uint64_t sum = 0;
-    QDirIterator it(path, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+    QDirIterator it(fi.filePath(), QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         if (cancelFlag.load(std::memory_order_relaxed)) break;
         it.next();
@@ -195,7 +194,7 @@ bool runLocalToLocal(TransferTask& task,
         targetPath = uniqueLocalCopyTarget(task.destDir, task.itemName);
     }
 
-    const uint64_t totalBytes = computeLocalSize(task.sourcePath, cancelFlag);
+    const uint64_t totalBytes = computeLocalSize(srcInfo, cancelFlag);
     task.totalBytes = totalBytes;
 
     if (!srcInfo.isDir()) {
@@ -364,7 +363,7 @@ bool runLocalRemoteRsync(TransferTask& task,
     }
 
     QString stderrAccum;
-    uint64_t knownTotal = isUpload ? computeLocalSize(task.sourcePath, cancelFlag) : task.totalBytes;
+    uint64_t knownTotal = isUpload ? computeLocalSize(QFileInfo(task.sourcePath), cancelFlag) : task.totalBytes;
 
     while (proc.state() != QProcess::NotRunning) {
         if (cancelFlag.load(std::memory_order_relaxed)) {
@@ -438,11 +437,11 @@ bool runLocalRemoteNative(TransferTask& task,
             return false;
         }
         const QString remoteTarget = joinRemotePath(task.destDir, task.itemName);
-        const uint64_t totalBytes = computeLocalSize(task.sourcePath, cancelFlag);
+        const uint64_t totalBytes = computeLocalSize(srcInfo, cancelFlag);
         task.totalBytes = totalBytes;
 
         if (!srcInfo.isDir()) {
-            if (!client.mkdirRecursive(task.destDir, errorOut, &cancelFlag)) return false;
+            if (!useSftp && !client.mkdirRecursive(task.destDir, errorOut, &cancelFlag)) return false;
             auto onProg = [&](uint64_t done, uint64_t tot) { prog.update(done, tot); };
             bool ok = useSftp ? client.uploadFileSftp(task.sourcePath, remoteTarget, onProg, &cancelFlag, errorOut)
                               : client.uploadFileScp(task.sourcePath, remoteTarget, onProg, &cancelFlag, errorOut);
@@ -490,14 +489,18 @@ bool runLocalRemoteNative(TransferTask& task,
     FileEntry st;
     bool isDir = task.isDir;
     QString stErr;
-    if (client.statPath(task.sourcePath, st, stErr, &cancelFlag)) {
+    // Directory children already have their type and size from the scan.
+    if (task.batchId == 0 && client.statPath(task.sourcePath, st, stErr, &cancelFlag)) {
         isDir = st.isDir;
         if (!isDir) task.totalBytes = st.size;
     }
 
     const QString localTarget = LocalFileSystem::joinPath(task.destDir, task.itemName);
     if (!isDir) {
-        auto onProg = [&](uint64_t done, uint64_t tot) { prog.update(done, tot); };
+        auto onProg = [&](uint64_t done, uint64_t tot) {
+            task.totalBytes = tot;
+            prog.update(done, tot);
+        };
         bool ok = useSftp ? client.downloadFileSftp(task.sourcePath, localTarget, onProg, &cancelFlag, errorOut)
                           : client.downloadFileScp(task.sourcePath, localTarget, onProg, &cancelFlag, errorOut);
         if (ok) prog.update(task.totalBytes, task.totalBytes, true);
@@ -608,7 +611,7 @@ bool runRemoteDirect(TransferTask& task,
 }
 
 // ---------------------------------------------------------------------------
-// 5. Remote A -> Remote B (Zero-Disk Local Streaming Relay, fixed 256 KiB RAM)
+// 5. Remote A -> Remote B (Zero-Disk Local Streaming Relay, up to 256 KiB transfer buffer)
 // ---------------------------------------------------------------------------
 bool runRemoteRelay(TransferTask& task,
                     SshClient& srcClient,
@@ -621,7 +624,7 @@ bool runRemoteRelay(TransferTask& task,
     FileEntry st;
     bool isDir = task.isDir;
     QString stErr;
-    if (srcClient.statPath(task.sourcePath, st, stErr, &cancelFlag)) {
+    if (task.batchId == 0 && srcClient.statPath(task.sourcePath, st, stErr, &cancelFlag)) {
         isDir = st.isDir;
         if (!isDir) task.totalBytes = st.size;
     }
@@ -632,7 +635,10 @@ bool runRemoteRelay(TransferTask& task,
         bool ok = SshClient::relayFileStream(
             srcClient, task.sourcePath, srcUseSftp,
             dstClient, dstTarget, dstUseSftp,
-            [&](uint64_t done, uint64_t tot) { prog.update(done, tot); },
+            [&](uint64_t done, uint64_t tot) {
+                task.totalBytes = tot;
+                prog.update(done, tot);
+            },
             &cancelFlag, errorOut);
         if (ok) prog.update(task.totalBytes, task.totalBytes, true);
         return ok;
@@ -826,10 +832,8 @@ bool TransferWorker::execute(TransferTask& task,
                 errorOut = QStringLiteral("Canceled");
                 return false;
             }
-            // If cached connection dropped mid-transfer, drop it so next retry reconnects cleanly
-            if (sessionCache && !remoteClient.isConnected()) {
-                sessionCache->clear();
-            }
+            // A failed close may invalidate the socket. The next acquire will reconnect.
+            if (!remoteClient.isConnected()) break;
             if (i + 1 < attempts.size() && cb.onLog) {
                 cb.onLog(QStringLiteral("[Task #%1] %2 failed (%3); degrading to %4")
                              .arg(task.id)
@@ -941,6 +945,7 @@ bool TransferWorker::execute(TransferTask& task,
             errorOut = QStringLiteral("Canceled");
             return false;
         }
+        if (!srcClient.isConnected() || !dstClient.isConnected()) break;
         if (proto == TransferProtocol::RemoteDirectRsync) {
             const bool sshLayerFailed =
                 attemptErr.contains(QLatin1String("Permission denied"), Qt::CaseInsensitive) ||

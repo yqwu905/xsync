@@ -37,6 +37,7 @@
 #include <QShortcut>
 #include <QSet>
 #include <QStyle>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QUuid>
@@ -683,6 +684,7 @@ void FilePane::navigateTo(const QString& path, bool recordHistory) {
                 [this, watcher, canceled, norm, recordHistory]() {
             watcher->deleteLater();
             if (canceled->load()) return;
+            localListingCancel_.reset();
             auto [entries, error] = watcher->future().takeResult();
             if (!error.isEmpty()) {
                 updateHeaderUi(tr("Error"), true);
@@ -768,6 +770,17 @@ void FilePane::goHome() {
     } else {
         navigateTo(QStringLiteral("/"), true);
     }
+}
+
+void FilePane::requestTransferRefresh() {
+    if (transferRefreshPending_) return;
+    transferRefreshPending_ = true;
+    QTimer::singleShot(250, this, [this]() {
+        transferRefreshPending_ = false;
+        // Avoid canceling navigation or stacking directory scans on slow SMB/SSH links.
+        if (localListingCancel_ || busy_) requestTransferRefresh();
+        else refresh();
+    });
 }
 
 void FilePane::refresh() {

@@ -54,6 +54,7 @@ public:
     void goBack();
     void goHome();
     void refresh();
+    void requestTransferRefresh();
     void reconnect();
     void setShowHidden(bool show);
     void focusFileList();
@@ -120,6 +121,7 @@ private:
     std::vector<QString> history_;
     bool connected_ = false;
     bool busy_ = false;
+    bool transferRefreshPending_ = false;
     std::shared_ptr<std::atomic<bool>> localListingCancel_;
 
     // UI widgets

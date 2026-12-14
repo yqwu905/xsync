@@ -44,15 +44,13 @@ QColor colorForStatus(TransferStatus st) {
 // TransferQueueModel
 // ---------------------------------------------------------------------------
 TransferQueueModel::TransferQueueModel(TransferManager* manager, QObject* parent)
-    : QAbstractItemModel(parent) {
+    : QAbstractItemModel(parent), manager_(manager) {
     if (manager) {
         for (const TransferBatch& b : manager->batches()) {
-            batches_.insert(b.id, b);
             batchChildren_.insert(b.id, {});
             topItems_.push_back({true, b.id});
         }
         for (const TransferTask& t : manager->tasks()) {
-            tasks_.insert(t.id, t);
             if (t.batchId > 0 && batchChildren_.contains(t.batchId)) {
                 batchChildren_[t.batchId].push_back(t.id);
             } else if (t.batchId == 0) {
@@ -66,6 +64,12 @@ TransferQueueModel::TransferQueueModel(TransferManager* manager, QObject* parent
         connect(manager, &TransferManager::taskUpdated, this, &TransferQueueModel::onTaskUpdated);
         connect(manager, &TransferManager::taskRemoved, this, &TransferQueueModel::onTaskRemoved);
         connect(manager, &TransferManager::finishedEntriesRemoved, this, &TransferQueueModel::onFinishedEntriesRemoved);
+        connect(manager, &QObject::destroyed, this, [this]() {
+            beginResetModel();
+            topItems_.clear();
+            batchChildren_.clear();
+            endResetModel();
+        });
     }
 }
 
@@ -82,10 +86,9 @@ int TransferQueueModel::findChildRow(uint64_t batchId, uint64_t taskId) const {
     auto it = batchChildren_.constFind(batchId);
     if (it == batchChildren_.constEnd()) return -1;
     const auto& vec = it.value();
-    for (size_t i = 0; i < vec.size(); ++i) {
-        if (vec[i] == taskId) return static_cast<int>(i);
-    }
-    return -1;
+    // IDs are assigned in insertion order and never change on retries.
+    const auto pos = std::lower_bound(vec.begin(), vec.end(), taskId);
+    return pos != vec.end() && *pos == taskId ? static_cast<int>(pos - vec.begin()) : -1;
 }
 
 QModelIndex TransferQueueModel::index(int row, int column, const QModelIndex& parent) const {
@@ -151,23 +154,21 @@ uint64_t TransferQueueModel::idForIndex(const QModelIndex& idx) const {
 }
 
 const TransferBatch* TransferQueueModel::batchForIndex(const QModelIndex& idx) const {
-    if (!isBatchIndex(idx)) return nullptr;
-    auto it = batches_.constFind(idForIndex(idx));
-    return it != batches_.constEnd() ? &it.value() : nullptr;
+    if (!manager_ || !isBatchIndex(idx)) return nullptr;
+    return manager_->findBatch(idForIndex(idx));
 }
 
 const TransferTask* TransferQueueModel::taskForIndex(const QModelIndex& idx) const {
-    if (!idx.isValid() || isBatchIndex(idx)) return nullptr;
-    auto it = tasks_.constFind(idForIndex(idx));
-    return it != tasks_.constEnd() ? &it.value() : nullptr;
+    if (!manager_ || !idx.isValid() || isBatchIndex(idx)) return nullptr;
+    return manager_->findTask(idForIndex(idx));
 }
 
 QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
     if (!index.isValid()) return {};
+    if (role == RoleIsBatch) return isBatchIndex(index);
+    if (role == RoleItemId) return QVariant::fromValue<qulonglong>(idForIndex(index));
 
     if (const TransferBatch* b = batchForIndex(index)) {
-        if (role == RoleIsBatch) return true;
-        if (role == RoleItemId) return QVariant::fromValue<qulonglong>(b->id);
         if (role == RoleProgressPercent) return b->progressPercent;
         if (role == RoleStatusInt) return static_cast<int>(b->status);
         if (role == RoleErrorText) return b->errorMessage;
@@ -236,8 +237,6 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
     }
 
     if (const TransferTask* t = taskForIndex(index)) {
-        if (role == RoleIsBatch) return false;
-        if (role == RoleItemId) return QVariant::fromValue<qulonglong>(t->id);
         if (role == RoleProgressPercent) return t->progressPercent;
         if (role == RoleStatusInt) return static_cast<int>(t->status);
         if (role == RoleErrorText) return t->errorMessage;
@@ -323,7 +322,6 @@ QVariant TransferQueueModel::headerData(int section, Qt::Orientation orientation
 void TransferQueueModel::onBatchAdded(const TransferBatch& b) {
     const int row = static_cast<int>(topItems_.size());
     beginInsertRows(QModelIndex(), row, row);
-    batches_.insert(b.id, b);
     batchChildren_.insert(b.id, {});
     topItems_.push_back({true, b.id});
     endInsertRows();
@@ -332,7 +330,6 @@ void TransferQueueModel::onBatchAdded(const TransferBatch& b) {
 void TransferQueueModel::onBatchUpdated(const TransferBatch& b) {
     const int row = findTopRow(true, b.id);
     if (row < 0) return;
-    batches_[b.id] = b;
     emit dataChanged(index(row, 0), index(row, ColCount - 1));
 }
 
@@ -340,18 +337,9 @@ void TransferQueueModel::onBatchRemoved(uint64_t batchId) {
     const int row = findTopRow(true, batchId);
     if (row < 0) return;
     beginRemoveRows(QModelIndex(), row, row);
-    eraseBatchData(batchId);
+    batchChildren_.remove(batchId);
     topItems_.erase(topItems_.begin() + row);
     endRemoveRows();
-}
-
-void TransferQueueModel::eraseBatchData(uint64_t batchId) {
-    const auto children = batchChildren_.find(batchId);
-    if (children != batchChildren_.end()) {
-        for (uint64_t id : children.value()) tasks_.remove(id);
-        batchChildren_.erase(children);
-    }
-    batches_.remove(batchId);
 }
 
 void TransferQueueModel::onFinishedEntriesRemoved(const QSet<uint64_t>& taskIds,
@@ -371,8 +359,7 @@ void TransferQueueModel::onFinishedEntriesRemoved(const QSet<uint64_t>& taskIds,
         beginRemoveRows({}, first, last);
         for (int row = first; row <= last; ++row) {
             const auto& entry = topItems_[row];
-            if (entry.isBatch) eraseBatchData(entry.id);
-            else tasks_.remove(entry.id);
+            if (entry.isBatch) batchChildren_.remove(entry.id);
         }
         topItems_.erase(topItems_.begin() + first, topItems_.begin() + last + 1);
         endRemoveRows();
@@ -388,7 +375,6 @@ void TransferQueueModel::onTaskAdded(const TransferTask& t) {
         auto& children = batchChildren_[t.batchId];
         const int row = static_cast<int>(children.size());
         beginInsertRows(parentIdx, row, row);
-        tasks_.insert(t.id, t);
         children.push_back(t.id);
         endInsertRows();
         return;
@@ -396,14 +382,11 @@ void TransferQueueModel::onTaskAdded(const TransferTask& t) {
 
     const int row = static_cast<int>(topItems_.size());
     beginInsertRows(QModelIndex(), row, row);
-    tasks_.insert(t.id, t);
     topItems_.push_back({false, t.id});
     endInsertRows();
 }
 
 void TransferQueueModel::onTaskUpdated(const TransferTask& t) {
-    if (!tasks_.contains(t.id)) return;
-    tasks_[t.id] = t;
     if (t.batchId > 0) {
         const int parentRow = findTopRow(true, t.batchId);
         const int childRow = findChildRow(t.batchId, t.id);
@@ -419,36 +402,21 @@ void TransferQueueModel::onTaskUpdated(const TransferTask& t) {
     }
 }
 
-void TransferQueueModel::onTaskRemoved(uint64_t taskId) {
-    auto it = tasks_.constFind(taskId);
-    if (it == tasks_.constEnd()) return;
-    const uint64_t bid = it.value().batchId;
-
-    if (bid > 0) {
-        const int parentRow = findTopRow(true, bid);
-        const int childRow = findChildRow(bid, taskId);
-        if (parentRow >= 0 && childRow >= 0) {
-            const QModelIndex pIdx = index(parentRow, 0);
-            beginRemoveRows(pIdx, childRow, childRow);
-            auto& vec = batchChildren_[bid];
-            vec.erase(vec.begin() + childRow);
-            tasks_.remove(taskId);
-            endRemoveRows();
-        } else {
-            tasks_.remove(taskId);
-        }
-        return;
-    }
-
-    const int row = findTopRow(false, taskId);
-    if (row >= 0) {
-        beginRemoveRows(QModelIndex(), row, row);
-        tasks_.remove(taskId);
-        topItems_.erase(topItems_.begin() + row);
-        endRemoveRows();
+void TransferQueueModel::onTaskRemoved(uint64_t taskId, uint64_t batchId) {
+    if (batchId > 0) {
+        const int parentRow = findTopRow(true, batchId);
+        const int childRow = findChildRow(batchId, taskId);
+        if (parentRow < 0 || childRow < 0) return;
+        beginRemoveRows(index(parentRow, 0), childRow, childRow);
+        auto& children = batchChildren_[batchId];
+        children.erase(children.begin() + childRow);
     } else {
-        tasks_.remove(taskId);
+        const int row = findTopRow(false, taskId);
+        if (row < 0) return;
+        beginRemoveRows({}, row, row);
+        topItems_.erase(topItems_.begin() + row);
     }
+    endRemoveRows();
 }
 
 // ---------------------------------------------------------------------------
