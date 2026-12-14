@@ -2,6 +2,7 @@
 
 #include "core/ShellUtils.h"
 
+#include <QByteArray>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -77,23 +78,12 @@ bool isCanceled(const std::atomic<bool>* flag) {
     return flag && flag->load(std::memory_order_relaxed);
 }
 
-// Scoped RAII guards to guarantee libssh2 handles never leak on any exit path
-struct SftpHandleGuard {
-    LIBSSH2_SFTP_HANDLE* h = nullptr;
-    ~SftpHandleGuard() {
-        if (h) libssh2_sftp_close_handle(h);
-    }
-};
-
-struct ChannelGuard {
-    LIBSSH2_CHANNEL* ch = nullptr;
-    ~ChannelGuard() {
-        if (ch) {
-            libssh2_channel_close(ch);
-            libssh2_channel_free(ch);
-        }
-    }
-};
+// libssh2 1.11 reads ahead 4x the buffer size in requests of up to 30000
+// bytes. An 8 KiB minimum pipelines a second READ for EOF on small files.
+QByteArray transferBuffer(uint64_t size, bool sftpRead = false) {
+    const auto capacity = std::clamp<uint64_t>(size, sftpRead ? 8192 : 4096, kTransferBufferSize);
+    return QByteArray(static_cast<qsizetype>(capacity), Qt::Uninitialized);
+}
 
 struct KbiAuthContext {
     QByteArray password;
@@ -229,7 +219,70 @@ int gInitRefCount = 0;
 
 }  // namespace
 
-struct SshClient::Impl {};
+// A nonblocking close still owns its handle until it stops returning EAGAIN.
+// Drain the acknowledgement even on cancellation. Bound teardown for an
+// unresponsive peer and invalidate the socket before returning it to the cache.
+template<class Close>
+int SshClient::finishClose(Close close) {
+    QElapsedTimer timer;
+    timer.start();
+    int rc;
+    while ((rc = close()) == LIBSSH2_ERROR_EAGAIN) {
+        if (socketAborted_ || timer.elapsed() >= 3000) {
+            socketAborted_ = true;
+#ifdef _WIN32
+            ::shutdown(toNative(socketFd_), SD_BOTH);
+#else
+            ::shutdown(toNative(socketFd_), SHUT_RDWR);
+#endif
+            // Let libssh2 observe the disconnect and release its local state.
+            close();
+            return LIBSSH2_ERROR_TIMEOUT;
+        }
+        waitSocket(100, nullptr);
+    }
+    return rc;
+}
+
+struct SshClient::SftpHandleGuard {
+    SshClient& owner;
+    LIBSSH2_SFTP_HANDLE* h = nullptr;
+
+    bool fileSize(uint64_t& size, const std::atomic<bool>* cancelFlag) {
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        int rc;
+        while ((rc = libssh2_sftp_fstat(h, &attrs)) == LIBSSH2_ERROR_EAGAIN) {
+            if (isCanceled(cancelFlag)) return false;
+            owner.waitSocket(100, cancelFlag);
+        }
+        if (rc || !(attrs.flags & LIBSSH2_SFTP_ATTR_SIZE)) return false;
+        size = attrs.filesize;
+        return true;
+    }
+
+    bool close(QString* error = nullptr) {
+        if (!h) return true;
+        const int rc = owner.finishClose([&] { return libssh2_sftp_close_handle(h); });
+        h = nullptr;
+        if (rc && error) {
+            *error = rc == LIBSSH2_ERROR_TIMEOUT
+                         ? QStringLiteral("SFTP close timed out")
+                         : owner.lastSftpError(QStringLiteral("SFTP close failed"));
+        }
+        return rc == 0;
+    }
+
+    ~SftpHandleGuard() { close(); }
+};
+
+struct SshClient::ChannelGuard {
+    SshClient& owner;
+    LIBSSH2_CHANNEL* ch = nullptr;
+    ~ChannelGuard() {
+        // libssh2_channel_free also closes an open channel.
+        if (ch) owner.finishClose([&] { return libssh2_channel_free(ch); });
+    }
+};
 
 SshGlobalInit::SshGlobalInit() {
     std::lock_guard<std::mutex> lock(initMutex());
@@ -254,7 +307,7 @@ SshGlobalInit::~SshGlobalInit() {
     }
 }
 
-SshClient::SshClient() : impl_(std::make_unique<Impl>()) {}
+SshClient::SshClient() = default;
 
 SshClient::~SshClient() {
     disconnect();
@@ -262,15 +315,17 @@ SshClient::~SshClient() {
 
 void SshClient::disconnect() {
     if (sftp_) {
-        libssh2_sftp_shutdown(sftp_);
+        finishClose([&] { return libssh2_sftp_shutdown(sftp_); });
         sftp_ = nullptr;
     }
     if (session_) {
-        libssh2_session_disconnect(session_, "xsync closing");
-        libssh2_session_free(session_);
+        if (!socketAborted_)
+            finishClose([&] { return libssh2_session_disconnect(session_, "xsync closing"); });
+        finishClose([&] { return libssh2_session_free(session_); });
         session_ = nullptr;
     }
     closeSocket(socketFd_);
+    socketAborted_ = false;
 
     // Shut down jump host tunnel cleanly
     tunnelStop_.store(true, std::memory_order_relaxed);
@@ -285,7 +340,7 @@ void SshClient::disconnect() {
 }
 
 bool SshClient::isConnected() const {
-    return session_ != nullptr && socketFd_ != kInvalidSocket;
+    return session_ != nullptr && socketFd_ != kInvalidSocket && !socketAborted_;
 }
 
 QString SshClient::lastSshError(const QString& fallback) const {
@@ -434,7 +489,7 @@ bool SshClient::connectToHost(const SessionProfile& profile,
         int64_t listenCopy = listenFd_;
         int64_t jumpSock = jumpClient_->socketFd_;
         tunnelThread_ = std::thread([this, listenCopy, jumpSock, tunnelCh]() {
-            ChannelGuard chGuard{tunnelCh};
+            ChannelGuard chGuard{*jumpClient_, tunnelCh};
             setNonBlocking(listenCopy, true);
 
             int64_t clientFd = kInvalidSocket;
@@ -459,6 +514,9 @@ bool SshClient::connectToHost(const SessionProfile& profile,
 #endif
                         clientFd = static_cast<int64_t>(accepted);
                         setNonBlocking(clientFd, true);
+                        const int noDelay = 1;
+                        ::setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY,
+                                     reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
                         break;
                     }
                 }
@@ -476,14 +534,14 @@ bool SshClient::connectToHost(const SessionProfile& profile,
                                                           static_cast<size_t>(n - off));
                         if (w > 0) {
                             off += w;
-                        } else if (w == LIBSSH2_ERROR_EAGAIN) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        } else if (w == LIBSSH2_ERROR_EAGAIN || w == 0) {
+                            jumpClient_->waitSocket(50, &tunnelStop_);
                         } else {
                             tunnelStop_.store(true, std::memory_order_relaxed);
                             break;
                         }
                     }
-                } else if (n == 0) {
+                } else if (n == 0 || !lastSocketWouldBlock()) {
                     break;
                 }
 
@@ -496,8 +554,14 @@ bool SshClient::connectToHost(const SessionProfile& profile,
                                            static_cast<int>(r - off), 0);
                         if (w > 0) {
                             off += w;
-                        } else if (lastSocketWouldBlock()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        } else if (w < 0 && lastSocketWouldBlock()) {
+#ifdef _WIN32
+                            WSAPOLLFD writable{toNative(clientFd), POLLOUT, 0};
+                            ::WSAPoll(&writable, 1, 50);
+#else
+                            struct pollfd writable{toNative(clientFd), POLLOUT, 0};
+                            ::poll(&writable, 1, 50);
+#endif
                         } else {
                             tunnelStop_.store(true, std::memory_order_relaxed);
                             break;
@@ -509,7 +573,9 @@ bool SshClient::connectToHost(const SessionProfile& profile,
                     break;
                 }
 
-                // Brief poll on both sockets to avoid busy spin
+                // Drain both directions before polling. libssh2 can still have
+                // buffered packets when neither socket reports readability.
+                if (n > 0 || r > 0) continue;
 #ifdef _WIN32
                 WSAPOLLFD pfds[2]{};
                 pfds[0].fd = toNative(clientFd);
@@ -761,7 +827,7 @@ ExecResult SshClient::execCommand(const QString& command,
             return res;
         }
     }
-    ChannelGuard guard{ch};
+    ChannelGuard guard{*this, ch};
 
     if (requestAgentForward) {
         // Best-effort agent forwarding request; ignored if server declines
@@ -898,7 +964,7 @@ bool SshClient::listDirectory(const QString& remotePath,
             errorOut = lastSftpError(QStringLiteral("Cannot open directory %1").arg(normPath));
             return false;
         }
-        SftpHandleGuard guard{dir};
+        SftpHandleGuard guard{*this, dir};
 
         char nameBuf[1024];
         const QString pathPrefix = normPath.endsWith(QLatin1Char('/')) ? normPath : normPath + QLatin1Char('/');
@@ -948,7 +1014,7 @@ bool SshClient::listDirectory(const QString& remotePath,
             }
             outEntries.push_back(std::move(e));
         }
-        return true;
+        return guard.close(&errorOut);
     }
 
     // Fallback when SFTP subsystem is disabled: list via POSIX shell exec
@@ -1246,6 +1312,7 @@ bool SshClient::uploadFileSftp(const QString& localPath,
     const QString normRemote = normalizeRemotePath(remotePath);
     const QByteArray remoteUtf8 = normRemote.toUtf8();
     LIBSSH2_SFTP_HANDLE* fh = nullptr;
+    bool retriedParent = false;
     while (true) {
         if (isCanceled(cancelFlag)) {
             errorOut = QStringLiteral("Canceled");
@@ -1256,17 +1323,26 @@ bool SshClient::uploadFileSftp(const QString& localPath,
                                LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
                                    LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
         if (fh) break;
-        if (libssh2_session_last_errno(session_) == LIBSSH2_ERROR_EAGAIN) {
+        const int rc = libssh2_session_last_errno(session_);
+        if (rc == LIBSSH2_ERROR_EAGAIN) {
             waitSocket(100, cancelFlag);
-        } else {
-            errorOut = lastSftpError(QStringLiteral("Cannot open remote file for write: %1").arg(normRemote));
-            return false;
+            continue;
         }
+        // The destination normally exists (the folder scanner prepares it).
+        // Avoid a separate STAT round trip for every successful file open.
+        const auto status = libssh2_sftp_last_error(sftp_);
+        if (!retriedParent && rc == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+            (status == LIBSSH2_FX_NO_SUCH_FILE || status == LIBSSH2_FX_NO_SUCH_PATH)) {
+            retriedParent = true;
+            if (!mkdirRecursive(parentRemotePath(normRemote), errorOut, cancelFlag)) return false;
+            continue;
+        }
+        errorOut = lastSftpError(QStringLiteral("Cannot open remote file for write: %1").arg(normRemote));
+        return false;
     }
-    SftpHandleGuard guard{fh};
+    SftpHandleGuard guard{*this, fh};
 
-    // Single fixed 256 KiB reusable buffer -> strictly flat memory footprint
-    std::vector<char> buffer(kTransferBufferSize);
+    QByteArray buffer = transferBuffer(totalBytes);
     uint64_t sent = 0;
 
     while (true) {
@@ -1289,7 +1365,7 @@ bool SshClient::uploadFileSftp(const QString& localPath,
             }
             ssize_t nWritten = libssh2_sftp_write(fh, buffer.data() + offset,
                                                   static_cast<size_t>(nRead - offset));
-            if (nWritten == LIBSSH2_ERROR_EAGAIN) {
+            if (nWritten == LIBSSH2_ERROR_EAGAIN || nWritten == 0) {
                 waitSocket(100, cancelFlag);
                 continue;
             }
@@ -1302,6 +1378,7 @@ bool SshClient::uploadFileSftp(const QString& localPath,
             if (progressCb) progressCb(sent, totalBytes);
         }
     }
+    if (!guard.close(&errorOut)) return false;
     if (progressCb) progressCb(totalBytes, totalBytes);
     return true;
 }
@@ -1331,16 +1408,13 @@ bool SshClient::downloadFileSftp(const QString& remotePath,
             return false;
         }
     }
-    SftpHandleGuard guard{fh};
+    SftpHandleGuard guard{*this, fh};
 
-    LIBSSH2_SFTP_ATTRIBUTES attrs{};
     uint64_t totalBytes = 0;
-    int statRc = 0;
-    while ((statRc = libssh2_sftp_fstat(fh, &attrs)) == LIBSSH2_ERROR_EAGAIN) {
-        if (!waitSocket(100, cancelFlag)) break;
-    }
-    if (statRc == 0 && (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-        totalBytes = attrs.filesize;
+    const bool sizeKnown = guard.fileSize(totalBytes, cancelFlag);
+    if (isCanceled(cancelFlag)) {
+        errorOut = QStringLiteral("Canceled");
+        return false;
     }
 
     QFileInfo lfi(localPath);
@@ -1352,7 +1426,7 @@ bool SshClient::downloadFileSftp(const QString& remotePath,
         return false;
     }
 
-    std::vector<char> buffer(kTransferBufferSize);
+    QByteArray buffer = transferBuffer(sizeKnown ? totalBytes : kTransferBufferSize, true);
     uint64_t received = 0;
 
     while (true) {
@@ -1377,7 +1451,15 @@ bool SshClient::downloadFileSftp(const QString& remotePath,
         received += static_cast<uint64_t>(nRead);
         if (progressCb) progressCb(received, std::max(totalBytes, received));
     }
-    localFile.flush();
+    if (sizeKnown && received < totalBytes) {
+        errorOut = QStringLiteral("Incomplete SFTP download");
+        return false;
+    }
+    if (!guard.close(&errorOut)) return false;
+    if (!localFile.flush()) {
+        errorOut = QStringLiteral("Local write error: %1").arg(localFile.errorString());
+        return false;
+    }
     if (progressCb) progressCb(received, std::max(totalBytes, received));
     return true;
 }
@@ -1416,9 +1498,9 @@ bool SshClient::uploadFileScp(const QString& localPath,
             return false;
         }
     }
-    ChannelGuard guard{ch};
+    ChannelGuard guard{*this, ch};
 
-    std::vector<char> buffer(kTransferBufferSize);
+    QByteArray buffer = transferBuffer(totalBytes);
     uint64_t sent = 0;
 
     while (sent < totalBytes) {
@@ -1426,8 +1508,12 @@ bool SshClient::uploadFileScp(const QString& localPath,
             errorOut = QStringLiteral("Canceled");
             return false;
         }
-        const qint64 nRead = localFile.read(buffer.data(), static_cast<qint64>(buffer.size()));
-        if (nRead <= 0) break;
+        const auto want = std::min<uint64_t>(buffer.size(), totalBytes - sent);
+        const qint64 nRead = localFile.read(buffer.data(), static_cast<qint64>(want));
+        if (nRead <= 0) {
+            errorOut = QStringLiteral("Incomplete local read during SCP upload");
+            return false;
+        }
 
         qint64 offset = 0;
         while (offset < nRead) {
@@ -1437,7 +1523,7 @@ bool SshClient::uploadFileScp(const QString& localPath,
             }
             ssize_t w = libssh2_channel_write(ch, buffer.data() + offset,
                                               static_cast<size_t>(nRead - offset));
-            if (w == LIBSSH2_ERROR_EAGAIN) {
+            if (w == LIBSSH2_ERROR_EAGAIN || w == 0) {
                 waitSocket(100, cancelFlag);
                 continue;
             }
@@ -1492,7 +1578,7 @@ bool SshClient::downloadFileScp(const QString& remotePath,
             return false;
         }
     }
-    ChannelGuard guard{ch};
+    ChannelGuard guard{*this, ch};
 
     const uint64_t totalBytes = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(st.st_size)));
     QFileInfo lfi(localPath);
@@ -1503,7 +1589,7 @@ bool SshClient::downloadFileScp(const QString& remotePath,
         return false;
     }
 
-    std::vector<char> buffer(kTransferBufferSize);
+    QByteArray buffer = transferBuffer(totalBytes);
     uint64_t received = 0;
 
     while (received < totalBytes) {
@@ -1530,7 +1616,10 @@ bool SshClient::downloadFileScp(const QString& remotePath,
         received += static_cast<uint64_t>(nRead);
         if (progressCb) progressCb(received, totalBytes);
     }
-    localFile.flush();
+    if (received != totalBytes || !localFile.flush()) {
+        errorOut = QStringLiteral("Incomplete SCP download or local write error");
+        return false;
+    }
     if (progressCb) progressCb(totalBytes, totalBytes);
     return true;
 }
@@ -1550,9 +1639,10 @@ bool SshClient::relayFileStream(SshClient& srcClient,
     const QByteArray dstUtf8 = normDst.toUtf8();
 
     // Open Source Handle (SFTP or SCP)
-    SftpHandleGuard srcSftpGuard;
-    ChannelGuard srcScpGuard;
+    SftpHandleGuard srcSftpGuard{srcClient};
+    ChannelGuard srcScpGuard{srcClient};
     uint64_t totalBytes = 0;
+    bool sizeKnown = true;
 
     if (srcUseSftp) {
         if (!srcClient.ensureSftp(errorOut, cancelFlag)) return false;
@@ -1570,13 +1660,10 @@ bool SshClient::relayFileStream(SshClient& srcClient,
                 return false;
             }
         }
-        LIBSSH2_SFTP_ATTRIBUTES attrs{};
-        int stRc = 0;
-        while ((stRc = libssh2_sftp_fstat(srcSftpGuard.h, &attrs)) == LIBSSH2_ERROR_EAGAIN) {
-            if (!srcClient.waitSocket(100, cancelFlag)) break;
-        }
-        if (stRc == 0 && (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-            totalBytes = attrs.filesize;
+        sizeKnown = srcSftpGuard.fileSize(totalBytes, cancelFlag);
+        if (!sizeKnown && !dstUseSftp) {
+            errorOut = QStringLiteral("SCP relay requires a known source size");
+            return false;
         }
     } else {
         libssh2_struct_stat st{};
@@ -1598,8 +1685,8 @@ bool SshClient::relayFileStream(SshClient& srcClient,
     }
 
     // Open Destination Handle (SFTP or SCP)
-    SftpHandleGuard dstSftpGuard;
-    ChannelGuard dstScpGuard;
+    SftpHandleGuard dstSftpGuard{dstClient};
+    ChannelGuard dstScpGuard{dstClient};
 
     if (dstUseSftp) {
         if (!dstClient.ensureSftp(errorOut, cancelFlag)) return false;
@@ -1639,8 +1726,7 @@ bool SshClient::relayFileStream(SshClient& srcClient,
         }
     }
 
-    // Zero-disk-buffer, fixed 256 KiB streaming relay loop
-    std::vector<char> buffer(kTransferBufferSize);
+    QByteArray buffer = transferBuffer(sizeKnown ? totalBytes : kTransferBufferSize, srcUseSftp);
     uint64_t relayed = 0;
 
     while (true) {
@@ -1662,7 +1748,17 @@ bool SshClient::relayFileStream(SshClient& srcClient,
             srcClient.waitSocket(100, cancelFlag);
             continue;
         }
-        if (nRead == 0) break;
+        if (nRead == 0) {
+            if (sizeKnown && relayed < totalBytes) {
+                errorOut = QStringLiteral("Incomplete relay source file");
+                return false;
+            }
+            break;
+        }
+        if (!dstUseSftp && nRead > 0 && static_cast<uint64_t>(nRead) > totalBytes - relayed) {
+            errorOut = QStringLiteral("Source size changed during SCP relay");
+            return false;
+        }
         if (nRead < 0) {
             errorOut = srcUseSftp ? srcClient.lastSftpError(QStringLiteral("Relay source read failed"))
                                   : srcClient.lastSshError(QStringLiteral("Relay source SCP read failed"));
@@ -1683,7 +1779,7 @@ bool SshClient::relayFileStream(SshClient& srcClient,
                 nWritten = libssh2_channel_write(dstScpGuard.ch, buffer.data() + offset,
                                                  static_cast<size_t>(nRead - offset));
             }
-            if (nWritten == LIBSSH2_ERROR_EAGAIN) {
+            if (nWritten == LIBSSH2_ERROR_EAGAIN || nWritten == 0) {
                 dstClient.waitSocket(100, cancelFlag);
                 continue;
             }
@@ -1710,6 +1806,7 @@ bool SshClient::relayFileStream(SshClient& srcClient,
         }
     }
 
+    if (!dstSftpGuard.close(&errorOut) || !srcSftpGuard.close(&errorOut)) return false;
     if (progressCb) progressCb(relayed, std::max(totalBytes, relayed));
     return true;
 }

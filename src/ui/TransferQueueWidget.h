@@ -4,6 +4,7 @@
 
 #include <QAbstractItemModel>
 #include <QHash>
+#include <QPointer>
 #include <QSortFilterProxyModel>
 #include <QSet>
 #include <QStyledItemDelegate>
@@ -22,7 +23,7 @@ class TransferManager;
 // Pure 2-level hierarchical Model/View for the Transfer Queue:
 //   - Top-level rows: Directory TransferBatch groups AND standalone single-file TransferTasks
 //   - Child rows under a TransferBatch: each individual file inside that directory
-// Zero per-row QProgressBar child widgets -> flat memory usage even with thousands of files.
+// Each window keeps only row IDs. The manager owns the task and batch data.
 class TransferQueueModel : public QAbstractItemModel {
     Q_OBJECT
 public:
@@ -74,14 +75,12 @@ private:
     void onBatchUpdated(const TransferBatch& b);
     void onBatchRemoved(uint64_t batchId);
     void onFinishedEntriesRemoved(const QSet<uint64_t>& taskIds, const QSet<uint64_t>& batchIds);
-    void eraseBatchData(uint64_t batchId);
     void onTaskAdded(const TransferTask& t);
     void onTaskUpdated(const TransferTask& t);
-    void onTaskRemoved(uint64_t taskId);
+    void onTaskRemoved(uint64_t taskId, uint64_t batchId);
 
+    QPointer<TransferManager> manager_;
     std::vector<TopEntry> topItems_;
-    QHash<uint64_t, TransferBatch> batches_;
-    QHash<uint64_t, TransferTask> tasks_;
     QHash<uint64_t, std::vector<uint64_t>> batchChildren_;
 };
 
@@ -141,7 +140,7 @@ private:
     void showErrorDetails(const QModelIndex& proxyIdx);
     void showContextMenu(const QPoint& pos);
 
-    TransferManager* manager_ = nullptr;
+    QPointer<TransferManager> manager_;
     TransferQueueModel* model_ = nullptr;
     TransferQueueFilterProxy* proxy_ = nullptr;
     QTreeView* view_ = nullptr;

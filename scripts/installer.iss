@@ -1,6 +1,6 @@
 ; Inno Setup script for xsync Windows x64 Installer
 #define MyAppName "xsync"
-#define MyAppVersion "1.0.10"
+#define MyAppVersion "1.0.11"
 #define MyAppPublisher "xsync"
 #define MyAppExeName "xsync.exe"
 
@@ -8,6 +8,8 @@
 AppId={{7B6F5C42-9E12-4F4A-A3B9-98C47E19F510}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoProductVersion={#MyAppVersion}.0
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}

@@ -26,7 +26,7 @@ public:
     static bool renamePath(const QString& oldPath, const QString& newPath, QString& errorOut);
     static bool removePath(const QString& path, QString& errorOut);
 
-    // Streaming file copy using fixed 256 KiB buffer with progress + cancel
+    // Native Windows copy for large new files, otherwise stream up to 256 KiB at a time.
     static bool copyFileStreaming(const QString& srcFile,
                                   const QString& dstFile,
                                   const std::function<void(uint64_t, uint64_t)>& progressCb,

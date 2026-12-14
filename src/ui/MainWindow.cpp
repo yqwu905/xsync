@@ -77,10 +77,17 @@ MainWindow::MainWindow(SessionStore* sessionStore,
     // Wire shared TransferManager signals
     if (transferMgr_) {
         connect(transferMgr_, &TransferManager::logMessage, this, &MainWindow::appendLog);
-        connect(transferMgr_, &TransferManager::queueStatsChanged, this, &MainWindow::updateStatusStats);
+        // Many short files can finish in one frame. Coalesce status scans and
+        // directory reloads without postponing them until the queue is idle.
+        auto* statsTimer = new QTimer(this);
+        statsTimer->setSingleShot(true);
+        connect(statsTimer, &QTimer::timeout, this, &MainWindow::updateStatusStats);
+        connect(transferMgr_, &TransferManager::queueStatsChanged, this, [statsTimer]() {
+            if (!statsTimer->isActive()) statsTimer->start(100);
+        });
         connect(transferMgr_, &TransferManager::paneRefreshRequested, this, [this](const QString& paneId) {
-            if (FilePane* lp = leftTabs_->findPaneById(paneId)) lp->refresh();
-            if (FilePane* rp = rightTabs_->findPaneById(paneId)) rp->refresh();
+            if (FilePane* lp = leftTabs_->findPaneById(paneId)) lp->requestTransferRefresh();
+            if (FilePane* rp = rightTabs_->findPaneById(paneId)) rp->requestTransferRefresh();
         });
     }
 
@@ -97,9 +104,10 @@ MainWindow::MainWindow(SessionStore* sessionStore,
     appendLog(tr("xsync ready | Local capabilities: %1 | Strategy: automatic by file size | Drag&Drop & Ctrl+C/V enabled")
                   .arg(localCaps.summaryBadge()));
 
-    ramTimer_ = new QTimer(this);
-    connect(ramTimer_, &QTimer::timeout, this, &MainWindow::updateStatusStats);
-    ramTimer_->start(2000);
+    auto* ramTimer = new QTimer(this);
+    connect(ramTimer, &QTimer::timeout, this, &MainWindow::updateRamStatus);
+    ramTimer->start(2000);
+    updateRamStatus();
     updateStatusStats();
 }
 
@@ -755,6 +763,7 @@ void MainWindow::onTrimMemory() {
         transferMgr_->clearFinished();
     }
     MemoryStats::trimProcessMemory();
+    updateRamStatus();
     updateStatusStats();
     appendLog(QCoreApplication::translate("xsync", "Trimmed process caches; current RSS: %1 MB")
                   .arg(MemoryStats::currentRssMegabytes(), 0, 'f', 1));
@@ -789,6 +798,9 @@ void MainWindow::updateStatusStats() {
             transferStatusLabel_->setText(QCoreApplication::translate("xsync", "Queue Idle"));
         }
     }
+}
+
+void MainWindow::updateRamStatus() {
     ramStatusLabel_->setText(
         QCoreApplication::translate("xsync", "RAM: %1 MB").arg(MemoryStats::currentRssMegabytes(), 0, 'f', 1));
 }
@@ -799,11 +811,11 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.10</h3>"
+            "<h3>xsync 1.0.11</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"
-            "<li><b>Remote ↔ Remote:</b> Direct server-to-server rsync/scp with automatic fallback to zero-disk 256 KiB streaming relay</li>"
+            "<li><b>Remote ↔ Remote:</b> Direct server-to-server rsync/scp with automatic fallback to a streaming relay using a 4–256 KiB buffer and no temporary files</li>"
             "<li><b>Productivity:</b> Multi-window, multi-tab panes, Explorer Drag & Drop, Ctrl+C / Ctrl+V</li>"
             "<li><b>Engine:</b> Qt %1 + libssh2 %2 + OpenSSL</li>"
             "<li><b>Local Capabilities:</b> %3</li>"

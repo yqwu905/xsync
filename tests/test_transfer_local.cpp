@@ -1,5 +1,6 @@
 #include "core/FileSystemBackend.h"
 #include "core/ProtocolNegotiator.h"
+#include "core/SshClient.h"
 #include "core/TransferManager.h"
 #include "ui/FileListModel.h"
 #include "ui/FileTableView.h"
@@ -113,6 +114,158 @@ private slots:
         QVERIFY(manager.hasUnfinishedTransfers());
         manager.cancelTask(id);
         QVERIFY(!manager.hasUnfinishedTransfers());
+    }
+
+    void testCopyProgressCancelAndOverwrite() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto src = temp.filePath(QStringLiteral("\u6e90.bin"));
+        const auto dst = temp.filePath(QStringLiteral("nested/\u76ee\u6807.bin"));
+        const QByteArray data(2 * 1024 * 1024 + 31, 'x');
+        QFile source(src);
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QCOMPARE(source.write(data), data.size());
+        source.close();
+
+        QString error;
+        std::atomic<bool> canceled{false};
+        const auto cancelOnProgress = [&](uint64_t, uint64_t) { canceled.store(true); };
+        QVERIFY(!LocalFileSystem::copyFileStreaming(src, dst, cancelOnProgress, &canceled, error));
+        QCOMPARE(error, QStringLiteral("Canceled"));
+        QVERIFY(!QFile::exists(dst));
+
+        canceled.store(false);
+        uint64_t last = 0;
+        const auto progress = [&](uint64_t copied, uint64_t total) {
+            QCOMPARE(total, static_cast<uint64_t>(data.size()));
+            QVERIFY(last <= copied && copied <= total);
+            last = copied;
+        };
+        QVERIFY2(LocalFileSystem::copyFileStreaming(src, dst, progress, &canceled, error), qPrintable(error));
+        QCOMPARE(last, static_cast<uint64_t>(data.size()));
+        QFile destination(dst);
+        QVERIFY(destination.open(QIODevice::ReadOnly));
+        QCOMPARE(destination.readAll(), data);
+        destination.close();
+
+        // Cancellation before opening an existing destination must preserve its contents.
+        QVERIFY(source.resize(1));
+        canceled.store(true);
+        QVERIFY(!LocalFileSystem::copyFileStreaming(src, dst, {}, &canceled, error));
+        QVERIFY(destination.open(QIODevice::ReadOnly));
+        QCOMPARE(destination.readAll(), data);
+        destination.close();
+
+        for (const int size : {1, 0}) {
+            QVERIFY(source.resize(size));
+            QVERIFY2(LocalFileSystem::copyFileStreaming(src, dst, {}, nullptr, error), qPrintable(error));
+            QVERIFY(destination.open(QIODevice::ReadOnly));
+            QCOMPARE(destination.readAll(), data.left(size));
+            destination.close();
+        }
+    }
+
+    // Opt in with a local OpenSSH server that shares the test process's filesystem.
+    void testSftpLoopback() {
+        if (!qEnvironmentVariableIsSet("XSYNC_TEST_SSH_PORT"))
+            QSKIP("Set XSYNC_TEST_SSH_PORT, XSYNC_TEST_SSH_USER and XSYNC_TEST_SSH_KEY for loopback SFTP");
+
+        SshGlobalInit init;
+        SessionProfile profile;
+        profile.host = QStringLiteral("127.0.0.1");
+        profile.port = qEnvironmentVariable("XSYNC_TEST_SSH_PORT").toUShort();
+        profile.username = qEnvironmentVariable("XSYNC_TEST_SSH_USER");
+        profile.authType = AuthType::PrivateKey;
+        profile.privateKeyPath = qEnvironmentVariable("XSYNC_TEST_SSH_KEY");
+        QVERIFY(profile.isValid() && !profile.privateKeyPath.isEmpty());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto src = temp.filePath("source");
+        const auto remote = temp.filePath("new/nested/remote");
+        const auto dst = temp.filePath("download");
+
+        SshClient client;
+        QString error;
+        QVERIFY2(client.connectToHost(profile, error), qPrintable(error));
+        for (const int size : {0, 1024, 2 * int(kTransferBufferSize) + 137}) {
+            QByteArray data(size, Qt::Uninitialized);
+            for (int i = 0; i < size; ++i) data[i] = static_cast<char>((i * 31 + i / 256) & 255);
+            QFile source(src);
+            QVERIFY(source.open(QIODevice::WriteOnly));
+            QCOMPARE(source.write(data), data.size());
+            source.close();
+            const int repetitions = size == 1024 ? 128 : 1;
+            for (int i = 0; i < repetitions; ++i) {
+                QVERIFY2(client.uploadFileSftp(src, remote, {}, nullptr, error), qPrintable(error));
+                QVERIFY2(client.downloadFileSftp(remote, dst, {}, nullptr, error), qPrintable(error));
+                QFile copy(dst);
+                QVERIFY(copy.open(QIODevice::ReadOnly));
+                QCOMPARE(copy.readAll(), data);
+            }
+        }
+
+        SshClient peer;
+        QVERIFY2(peer.connectToHost(profile, error), qPrintable(error));
+        const auto relay = temp.filePath("relay");
+        QVERIFY2(SshClient::relayFileStream(client, remote, true, peer, relay, true, {}, nullptr, error),
+                 qPrintable(error));
+        QFile source(src), copy(relay);
+        QVERIFY(source.open(QIODevice::ReadOnly) && copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), source.readAll());
+    }
+
+    void testBatchProgressAfterRetryAndResize() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir root(temp.path());
+        QVERIFY(root.mkdir("src"));
+        for (int i = 0; i < 12; ++i) {
+            QFile f(root.filePath(QStringLiteral("src/%1").arg(i)));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write("a"), qint64(1));
+        }
+        TransferManager manager;
+        manager.setPaused(true);
+        TransferTask folder;
+        folder.isDir = true;
+        folder.sourcePath = root.filePath("src");
+        folder.destDir = root.filePath("dst");
+        const auto id = manager.enqueueTask(folder);
+        QTRY_COMPARE(manager.findBatch(id)->totalFiles, 12);
+        manager.setMaxConcurrent(1);
+        const auto missing = manager.tasks().front().id;
+        const auto paused = manager.tasks().back().id;
+        const auto path = manager.findTask(missing)->sourcePath;
+        QVERIFY(QFile::remove(path));
+        // Changing a sibling synchronously rebuilds the aggregate during notification.
+        const auto connection = connect(&manager, &TransferManager::taskUpdated, this,
+                                        [&](const TransferTask& t) {
+            if (t.status == TransferStatus::Completed) manager.pauseTask(paused);
+        });
+        manager.setPaused(false);
+        QTRY_COMPARE(manager.findBatch(id)->status, TransferStatus::Paused);
+        QCOMPARE(manager.findBatch(id)->completedFiles, 10);
+        QCOMPARE(manager.findBatch(id)->activeFiles, 0);
+        QCOMPARE(manager.findBatch(id)->failedFiles, 1);
+        disconnect(connection);
+        manager.resumeTask(paused);
+        QTRY_COMPARE(manager.findBatch(id)->status, TransferStatus::Failed);
+        QCOMPARE(manager.findBatch(id)->completedFiles, 11);
+
+        QFile retry(path);
+        QVERIFY(retry.open(QIODevice::WriteOnly));
+        QCOMPARE(retry.write("changed"), qint64(7));
+        retry.close();
+        manager.retryTask(missing);
+        QTRY_COMPARE(manager.findBatch(id)->status, TransferStatus::Completed);
+        const auto* batch = manager.findBatch(id);
+        QCOMPARE(batch->activeFiles, 0);
+        QCOMPARE(batch->failedFiles, 0);
+        QCOMPARE(batch->completedFiles, 12);
+        QCOMPARE(batch->totalBytes, uint64_t(18));
+        QCOMPARE(batch->transferredBytes, batch->totalBytes);
+        QCOMPARE(batch->speedBytesPerSec, 0.0);
+        QCOMPARE(batch->progressPercent, 100);
     }
 
     void testLocalFileAndDirectoryTransfer() {

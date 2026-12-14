@@ -8,10 +8,11 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 
 - **智能协议协商与自动降级**
   - **本地 ↔ 远端**：自动探测两端能力，自动模式下，小于 32 MiB 且大小已知的文件优先用 SFTP 复用连接，较大的文件在双方支持时优先用 `rsync`（支持断点续传 `--partial`、增量同步、压缩、Windows cwRsync/MSYS2/WSL 路径自动转换与密码 `SSH_ASKPASS`），否则无缝降级至内置 `libssh2` SFTP，若远端禁用了 SFTP 子系统则进一步降级至原生 SCP。
-  - **远端 ↔ 远端 (Remote ↔ Remote)**：默认优先尝试**远端直连**（源服务器直接 `rsync` / `scp` 到目标服务器，走内网不绕本地），若网络不通或未配置互信免密，自动降级为**本地零落盘流式中转**（使用固定 256 KiB 内存缓冲区边读边写，不产生临时文件、传 50 GB 内存也保持平稳）。
+  - **远端 ↔ 远端 (Remote ↔ Remote)**：默认优先尝试**远端直连**（源服务器直接 `rsync` / `scp` 到目标服务器，走内网不绕本地），若网络不通或未配置互信免密，自动降级为**本地零落盘流式中转**（按文件大小分配 4–256 KiB 的应用层缓冲区，边读边写，无需临时文件）。
 - **彻底解决 Xftp 内存泄漏痛点**
   - 扁平 `std::vector<FileEntry>` 虚拟表格模型（无 `QStandardItem` 对象爆炸），离开大目录自动回收堆内存。
   - 静态 SVG 图标缓存（无 Windows Shell COM / GDI 句柄泄漏）。
+  - 多窗口共享一份传输任务数据。队列按文件进度变化更新目录汇总，同一面板在 250 毫秒内合并多次传输完成后的刷新请求。
   - 传输队列使用自定义 `QStyledItemDelegate` 绘制进度条（无行级 `QProgressBar` 控件泄漏），完成历史严格有界自动淘汰（默认上限 500 条），日志严格限制 1000 行。
   - 所有 `libssh2` 会话、通道、SFTP 句柄均为严格 RAII 管理；状态栏实时显示进程 RSS 内存并支持一键压缩缓存。
 - **Xftp 风格高效交互**
@@ -25,6 +26,7 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 - **临时打开文件**：在文件上右键选「打开」或「打开方式」。远端文件会先下载为本地临时副本，退出 xsync 时清理。对副本的修改不会上传。
 - **恢复工作区**：退出后重新打开 xsync，可从「文件 → 恢复上次工作区」打开上次最后一个窗口中的本地标签页和已注册会话。快速连接请先保存为主机，才能在下次恢复。
 - **界面语言**：在「视图 → 语言」选择简体中文或 English，重启后生效。
+- **Windows 本地与共享目录复制**：大于 256 KiB 且目标文件尚不存在时使用 `CopyFileExW`，由 Windows 协调本地磁盘或 SMB 复制，支持进度与取消。覆盖已有文件和复制小文件时按块读写。
 - **Windows 共享文件夹**：在本地面板输入 UNC 路径（如 `\\server\share`）或 `smb://server/share`。
 
 ## 常用快捷键 (Shortcuts)
@@ -66,6 +68,10 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 ```bash
 ./scripts/build_linux.sh
 ```
+
+### 可选的 SFTP 回环测试
+
+在运行本机 OpenSSH 服务的测试机上，设置 `XSYNC_TEST_SSH_PORT`、`XSYNC_TEST_SSH_USER` 和 `XSYNC_TEST_SSH_KEY`（测试私钥文件路径），再运行 `ctest --test-dir build -R test_transfer_local -V`。测试连接 `127.0.0.1`，要求 SSH 用户可访问同一临时目录。它会在复用的连接上校验空文件、小文件、跨缓冲区文件和 SFTP 中转的内容。未设置端口时自动跳过该用例。
 
 ## 同名文件夹传输
 
