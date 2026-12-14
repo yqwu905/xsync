@@ -78,10 +78,10 @@ bool isCanceled(const std::atomic<bool>* flag) {
     return flag && flag->load(std::memory_order_relaxed);
 }
 
-// libssh2 prefetches up to four times the supplied read size. Keep small
-// transfers small, including reads of a zero-length file to confirm EOF.
-QByteArray transferBuffer(uint64_t size) {
-    const auto capacity = std::clamp<uint64_t>(size, 4096, kTransferBufferSize);
+// libssh2 1.11 reads ahead 4x the buffer size in requests of up to 30000
+// bytes. An 8 KiB minimum pipelines a second READ for EOF on small files.
+QByteArray transferBuffer(uint64_t size, bool sftpRead = false) {
+    const auto capacity = std::clamp<uint64_t>(size, sftpRead ? 8192 : 4096, kTransferBufferSize);
     return QByteArray(static_cast<qsizetype>(capacity), Qt::Uninitialized);
 }
 
@@ -1426,7 +1426,7 @@ bool SshClient::downloadFileSftp(const QString& remotePath,
         return false;
     }
 
-    QByteArray buffer = transferBuffer(sizeKnown ? totalBytes : kTransferBufferSize);
+    QByteArray buffer = transferBuffer(sizeKnown ? totalBytes : kTransferBufferSize, true);
     uint64_t received = 0;
 
     while (true) {
@@ -1726,7 +1726,7 @@ bool SshClient::relayFileStream(SshClient& srcClient,
         }
     }
 
-    QByteArray buffer = transferBuffer(sizeKnown ? totalBytes : kTransferBufferSize);
+    QByteArray buffer = transferBuffer(sizeKnown ? totalBytes : kTransferBufferSize, srcUseSftp);
     uint64_t relayed = 0;
 
     while (true) {
