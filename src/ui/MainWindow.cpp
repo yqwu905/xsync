@@ -811,11 +811,11 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.10</h3>"
+            "<h3>xsync 1.0.11</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"
-            "<li><b>Remote ↔ Remote:</b> Direct server-to-server rsync/scp with automatic fallback to zero-disk 256 KiB streaming relay</li>"
+            "<li><b>Remote ↔ Remote:</b> Direct server-to-server rsync/scp with automatic fallback to a streaming relay using a 4–256 KiB buffer and no temporary files</li>"
             "<li><b>Productivity:</b> Multi-window, multi-tab panes, Explorer Drag & Drop, Ctrl+C / Ctrl+V</li>"
             "<li><b>Engine:</b> Qt %1 + libssh2 %2 + OpenSSL</li>"
             "<li><b>Local Capabilities:</b> %3</li>"
