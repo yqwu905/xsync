@@ -166,32 +166,46 @@ jobs:
           Write-Host "Standalone smoke test PASSED! Screenshot size: $((Get-Item $smokePng).Length) bytes"
           Remove-Item $smokePng -Force
 
-          # Verify the packaged Windows GUI executable exposes MCP over inherited pipes.
-          $psi.Arguments = "--mcp"
-          $psi.RedirectStandardInput = $true
-          $psi.RedirectStandardOutput = $true
-          $mcpProc = [System.Diagnostics.Process]::Start($psi)
-          $mcpOutput = $mcpProc.StandardOutput.ReadToEndAsync()
-          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
-          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
-          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-          $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"xsync://mcp/guide"}}')
-          $mcpProc.StandardInput.Close()
-          if (-not $mcpProc.WaitForExit(30000)) {
-            $mcpProc.Kill()
-            throw "Packaged xsync MCP pipe test timed out."
+          # Keep stdin open to simulate an agent that outlives the desktop.
+          $psi.Arguments = "--enable-mcp"
+          $desktop = [System.Diagnostics.Process]::Start($psi)
+          $mcpProc = $null
+          $retryProc = $null
+          try {
+            if (-not $desktop.WaitForInputIdle(30000)) { throw "Desktop did not start" }
+            $desktop.Refresh()
+            $psi.Arguments = "--mcp"
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $mcpProc = [System.Diagnostics.Process]::Start($psi)
+            $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')
+            $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+            $mcpProc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"xsync://mcp/guide"}}')
+            $mcpResponses = @(foreach ($i in 1..3) {
+              $line = $mcpProc.StandardOutput.ReadLineAsync()
+              if (-not $line.Wait(10000)) { throw "MCP response timed out" }
+              $line.Result | ConvertFrom-Json
+            })
+            if ($mcpResponses.Count -ne 3 -or $mcpResponses[0].result.serverInfo.name -ne "xsync" -or
+                $mcpResponses[1].result.tools.name -notcontains "submit_transfer" -or
+                $mcpResponses[2].result.contents[0].text -notmatch "Agent integration") {
+              throw "Packaged xsync did not return the expected MCP tools and guide."
+            }
+            if ($mcpProc.HasExited) { throw "MCP bridge exited before desktop shutdown" }
+            $desktop.Refresh()
+            if (-not $desktop.CloseMainWindow() -or -not $desktop.WaitForExit(15000)) {
+              throw "Desktop did not close"
+            }
+            if (-not $mcpProc.WaitForExit(5000)) { throw "MCP bridge survived desktop shutdown" }
+            $retryProc = [System.Diagnostics.Process]::Start($psi)
+            if (-not $retryProc.WaitForExit(5000)) { throw "MCP reconnect kept xsync.exe open" }
+          } finally {
+            foreach ($child in @($retryProc, $mcpProc, $desktop)) {
+              if ($child -and -not $child.HasExited) { $child.Kill() }
+            }
           }
-          if ($mcpProc.ExitCode -ne 0) {
-            throw "Packaged xsync MCP pipe test failed with exit code $($mcpProc.ExitCode)."
-          }
-          $mcpResponses = @($mcpOutput.GetAwaiter().GetResult() -split '\r?\n' |
-            Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
-          if ($mcpResponses.Count -ne 3 -or $mcpResponses[0].result.serverInfo.name -ne "xsync" -or
-              $mcpResponses[1].result.tools.name -notcontains "submit_transfer" -or
-              $mcpResponses[2].result.contents[0].text -notmatch "Agent integration") {
-            throw "Packaged xsync did not return the expected MCP tools and guide."
-          }
-          Write-Host "Packaged xsync MCP pipe test PASSED."
+          Write-Host "Packaged xsync MCP pipe and shutdown tests PASSED."
 
           Compress-Archive -Path dist\xsync\* -DestinationPath dist\xsync-windows-x64-portable.zip -Force
           Get-ChildItem dist\xsync | Format-Table Name, Length
