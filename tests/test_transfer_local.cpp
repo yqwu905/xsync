@@ -116,6 +116,80 @@ private slots:
         QVERIFY(!manager.hasUnfinishedTransfers());
     }
 
+    void testQueueProgressAcrossFilesAndFolders() {
+        using Progress = TransferManager::QueueStats::Progress;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QDir root(temp.path());
+        QVERIFY(root.mkdir("folder"));
+        QFile child(root.filePath("folder/child"));
+        QVERIFY(child.open(QIODevice::WriteOnly));
+        QCOMPARE(child.write("abc"), qint64(3));
+        child.close();
+        QFile file(root.filePath("file"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("x"), qint64(1));
+        file.close();
+
+        TransferManager manager;
+        QCOMPARE(manager.queueStats().progress, Progress::Idle);
+        TransferTask folder;
+        folder.sourcePath = root.filePath("folder");
+        folder.destDir = root.filePath("dst");
+        folder.isDir = true;
+        const auto batch = manager.enqueueTask(folder);
+        QCOMPARE(manager.queueStats().progress, Progress::Indeterminate);
+        manager.setPaused(true);
+        QTRY_COMPARE(manager.queueStats().queued, 1);
+        manager.pauseBatch(batch);
+
+        TransferTask single;
+        single.sourcePath = file.fileName();
+        single.destDir = folder.destDir;
+        single.totalBytes = 1;
+        const auto id = manager.enqueueTask(single);
+        QCOMPARE(manager.queueStats().progress, Progress::Paused);
+        double liveFraction = 0.0;
+        connect(&manager, &TransferManager::taskUpdated, this, [&](const TransferTask& task) {
+            if (task.id == id && task.status == TransferStatus::Running)
+                liveFraction = manager.queueStats().fraction;
+        });
+        manager.setPaused(false);
+        QCOMPARE(manager.queueStats().progress, Progress::Normal);
+        QTRY_COMPARE(manager.findTask(id)->status, TransferStatus::Completed);
+        QCOMPARE(liveFraction, 0.25);
+        QCOMPARE(manager.queueStats().progress, Progress::Paused);
+        QCOMPARE(manager.queueStats().fraction, 0.25);
+
+        manager.clearFinished();
+        manager.resumeBatch(batch);
+        QCOMPARE(manager.queueStats().progress, Progress::Normal);
+        QCOMPARE(manager.queueStats().fraction, 0.25);
+        QTRY_COMPARE(manager.queueStats().progress, Progress::Idle);
+        QCOMPARE(manager.findBatch(batch)->status, TransferStatus::Completed);
+
+        // A new queue starts at zero even while the completed folder is in history.
+        manager.setPaused(true);
+        manager.enqueueTask(single);
+        QCOMPARE(manager.queueStats().fraction, 0.0);
+        manager.cancelAll();
+        QCOMPARE(manager.queueStats().progress, Progress::Idle);
+    }
+
+    void testQueueProgressWithUnknownSizeAndFailure() {
+        using Progress = TransferManager::QueueStats::Progress;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        TransferManager manager;
+        TransferTask missing;
+        missing.sourcePath = temp.filePath("missing");
+        missing.destDir = temp.path();
+        manager.enqueueTask(missing);
+        QCOMPARE(manager.queueStats().progress, Progress::Indeterminate);
+        QTRY_COMPARE(manager.queueStats().failed, 1);
+        QCOMPARE(manager.queueStats().progress, Progress::Idle);
+    }
+
     void testCopyProgressCancelAndOverwrite() {
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
@@ -257,6 +331,7 @@ private slots:
         QCOMPARE(retry.write("changed"), qint64(7));
         retry.close();
         manager.retryTask(missing);
+        QCOMPARE(manager.queueStats().fraction, 0.0);
         QTRY_COMPARE(manager.findBatch(id)->status, TransferStatus::Completed);
         const auto* batch = manager.findBatch(id);
         QCOMPARE(batch->activeFiles, 0);

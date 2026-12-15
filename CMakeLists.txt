@@ -150,7 +150,7 @@ target_link_libraries(xsync_ui PUBLIC
 )
 
 if(WIN32)
-    target_link_libraries(xsync_ui PRIVATE shell32)
+    target_link_libraries(xsync_ui PRIVATE shell32 ole32 uuid)
 endif()
 
 if(MSVC)

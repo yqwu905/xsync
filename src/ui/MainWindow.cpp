@@ -44,7 +44,65 @@
 #include <algorithm>
 #include <libssh2.h>
 
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
+#endif
+
 namespace xsync {
+
+#ifdef Q_OS_WIN
+struct MainWindow::TaskbarProgress {
+    explicit TaskbarProgress(HWND hwnd) : window(hwnd) {
+        if (FAILED(com) && com != RPC_E_CHANGED_MODE) return;
+        if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(list.GetAddressOf())))) return;
+        if (FAILED(list->HrInit())) list.Reset();
+    }
+
+    ~TaskbarProgress() {
+        list.Reset();
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+
+    void update(const TransferManager::QueueStats& stats) {
+        if (!list) return;
+        using Progress = TransferManager::QueueStats::Progress;
+        TBPFLAG state = TBPF_NOPROGRESS;
+        switch (stats.progress) {
+            case Progress::Idle: break;
+            case Progress::Indeterminate: state = TBPF_INDETERMINATE; break;
+            case Progress::Normal: state = TBPF_NORMAL; break;
+            case Progress::Paused: state = TBPF_PAUSED; break;
+        }
+        if (state != lastState) {
+            if (FAILED(list->SetProgressState(window, state))) return;
+            lastState = state;
+        }
+        if (state == TBPF_NORMAL || state == TBPF_PAUSED) {
+            constexpr ULONGLONG scale = 10000;
+            list->SetProgressValue(window, static_cast<ULONGLONG>(stats.fraction * scale), scale);
+        }
+    }
+
+    const HWND window;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    Microsoft::WRL::ComPtr<ITaskbarList3> list;
+    TBPFLAG lastState = TBPF_NOPROGRESS;
+};
+
+bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result) {
+    // Explorer sends this when the window gets its button and again after a shell restart.
+    static const UINT buttonCreated = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    const auto* msg = static_cast<const MSG*>(message);
+    if (buttonCreated && msg->message == buttonCreated && transferMgr_) {
+        taskbar_ = std::make_unique<TaskbarProgress>(msg->hwnd);
+        taskbar_->update(transferMgr_->queueStats());
+    }
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+#endif
 
 MainWindow::MainWindow(SessionStore* sessionStore,
                        TransferManager* transferMgr,
@@ -783,16 +841,16 @@ void MainWindow::applyTheme(bool dark) {
 
 void MainWindow::updateStatusStats() {
     if (transferMgr_) {
-        const int active = transferMgr_->activeCount();
-        const int queued = transferMgr_->queuedCount();
-        const int failed = transferMgr_->failedCount();
-        const double speed = transferMgr_->aggregateSpeedBytesPerSec();
-        if (active > 0 || queued > 0 || failed > 0) {
+        const auto stats = transferMgr_->queueStats();
+#ifdef Q_OS_WIN
+        if (taskbar_) taskbar_->update(stats);
+#endif
+        if (stats.active > 0 || stats.queued > 0 || stats.failed > 0) {
             QString text = QCoreApplication::translate("xsync", "Active: %1 | Queued: %2 | Speed: %3")
-                               .arg(active)
-                               .arg(queued)
-                               .arg(formatSpeed(speed));
-            if (failed > 0) text += QCoreApplication::translate("xsync", " | Failed: %1").arg(failed);
+                               .arg(stats.active)
+                               .arg(stats.queued)
+                               .arg(formatSpeed(stats.speedBytesPerSec));
+            if (stats.failed > 0) text += QCoreApplication::translate("xsync", " | Failed: %1").arg(stats.failed);
             transferStatusLabel_->setText(text);
         } else {
             transferStatusLabel_->setText(QCoreApplication::translate("xsync", "Queue Idle"));

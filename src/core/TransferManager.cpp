@@ -172,7 +172,14 @@ void TransferManager::cleanupFinishedScanners() {
     }
 }
 
+// Keep successful files in the progress total even if their history rows are
+// cleared or evicted. A new enqueue or retry after the queue drains starts fresh.
+void TransferManager::resetProgressIfIdle() {
+    if (completedBytes_ > 0 && !hasUnfinishedTransfers()) completedBytes_ = 0;
+}
+
 uint64_t TransferManager::enqueueTask(TransferTask task) {
+    resetProgressIfIdle();
     if (task.itemName.isEmpty()) {
         task.itemName = baseNameAnyPath(task.sourcePath);
     }
@@ -917,6 +924,7 @@ void TransferManager::retryTask(uint64_t taskId) {
     TransferTask& t = tasks_[static_cast<size_t>(idx)];
     if (t.status != TransferStatus::Failed && t.status != TransferStatus::Canceled) return;
 
+    resetProgressIfIdle();
     nextQueued_ = std::min(nextQueued_, static_cast<size_t>(idx));
     t.status = TransferStatus::Queued;
     t.progressPercent = 0;
@@ -1129,43 +1137,57 @@ bool TransferManager::hasUnfinishedTransfers() const {
            });
 }
 
-int TransferManager::activeCount() const {
-    int count = 0;
+TransferManager::QueueStats TransferManager::queueStats() const {
+    QueueStats stats;
+    bool hasPaused = false;
+    double total = 0;
+    double transferred = 0;
     for (const TransferTask& t : tasks_) {
-        if (t.status == TransferStatus::Running || t.status == TransferStatus::Negotiating) {
-            ++count;
+        switch (t.status) {
+            case TransferStatus::Running:
+                stats.speedBytesPerSec += t.speedBytesPerSec;
+                [[fallthrough]];
+            case TransferStatus::Negotiating:
+            case TransferStatus::Scanning:
+                ++stats.active;
+                break;
+            case TransferStatus::Queued:
+                ++stats.queued;
+                break;
+            case TransferStatus::Paused:
+                hasPaused = true;
+                break;
+            case TransferStatus::Failed:
+                ++stats.failed;
+                continue;
+            case TransferStatus::Completed:
+            case TransferStatus::Canceled:
+                continue;
         }
+        total += static_cast<double>(t.totalBytes);
+        transferred += static_cast<double>(std::min(t.transferredBytes, t.totalBytes));
     }
+
+    // Directory bytes are already counted by the individual file tasks.
+    bool scanning = false;
     for (const TransferBatch& b : batches_) {
-        if (b.isScanning || b.isCleaningBackup) ++count;
+        if (b.isScanning || b.isCleaningBackup) ++stats.active;
+        if (b.isScanning) scanning = true;
     }
-    return count;
-}
 
-int TransferManager::queuedCount() const {
-    int count = 0;
-    for (const TransferTask& t : tasks_) {
-        if (t.status == TransferStatus::Queued) ++count;
+    const bool hasWork = stats.active > 0 || stats.queued > 0;
+    if (!hasWork && !hasPaused) return stats;
+    if (total > 0) {
+        stats.fraction = (completedBytes_ + transferred) / (completedBytes_ + total);
     }
-    return count;
-}
-
-int TransferManager::failedCount() const {
-    int count = 0;
-    for (const TransferTask& t : tasks_) {
-        if (t.status == TransferStatus::Failed) ++count;
+    if (paused_ || !hasWork) {
+        stats.progress = QueueStats::Progress::Paused;
+    } else if (scanning || total == 0) {
+        stats.progress = QueueStats::Progress::Indeterminate;
+    } else {
+        stats.progress = QueueStats::Progress::Normal;
     }
-    return count;
-}
-
-double TransferManager::aggregateSpeedBytesPerSec() const {
-    double sum = 0.0;
-    for (const TransferTask& t : tasks_) {
-        if (t.status == TransferStatus::Running) {
-            sum += t.speedBytesPerSec;
-        }
-    }
-    return sum;
+    return stats;
 }
 
 void TransferManager::enforceHistoryBound() {
@@ -1369,6 +1391,7 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
                         t.status = TransferStatus::Completed;
                         t.progressPercent = 100;
                         t.transferredBytes = std::max(t.totalBytes, t.transferredBytes);
+                        completedBytes_ += static_cast<double>(t.transferredBytes);
                         t.errorMessage.clear();
                         t.statusMessage = QCoreApplication::translate("xsync", "Done (%1)").arg(protocolToString(finalProto));
                         t.finishedAt = QDateTime::currentDateTime();
