@@ -7,6 +7,7 @@
 #include <QMainWindow>
 #include <QPointer>
 #include <functional>
+#include <memory>
 
 class QCloseEvent;
 class QComboBox;
@@ -48,6 +49,9 @@ signals:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
+#endif
 
 private:
     void saveWorkspace() const;
@@ -105,6 +109,11 @@ private:
     QLabel* selectionStatusLabel_ = nullptr;
     QLabel* transferStatusLabel_ = nullptr;
     QLabel* ramStatusLabel_ = nullptr;
+
+#ifdef Q_OS_WIN
+    struct TaskbarProgress;
+    std::unique_ptr<TaskbarProgress> taskbar_;
+#endif
 };
 
 }  // namespace xsync

@@ -71,11 +71,22 @@ public:
     const TransferTask* findTask(uint64_t taskId) const;
     std::vector<TransferTask> tasksInBatch(uint64_t batchId) const;
 
+    struct QueueStats {
+        enum class Progress { Idle, Indeterminate, Normal, Paused };
+        int active = 0;
+        int queued = 0;
+        int failed = 0;
+        double speedBytesPerSec = 0.0;
+        Progress progress = Progress::Idle;
+        double fraction = 0.0;
+    };
+
     bool hasUnfinishedTransfers() const;
-    int activeCount() const;
-    int queuedCount() const;
-    int failedCount() const;
-    double aggregateSpeedBytesPerSec() const;
+    QueueStats queueStats() const;
+    int activeCount() const { return queueStats().active; }
+    int queuedCount() const { return queueStats().queued; }
+    int failedCount() const { return queueStats().failed; }
+    double aggregateSpeedBytesPerSec() const { return queueStats().speedBytesPerSec; }
 
     void shutdown();
 
@@ -119,6 +130,7 @@ private:
         std::thread thread;
     };
 
+    void resetProgressIfIdle();
     uint64_t enqueueDirectoryBatch(TransferTask dirTask);
     void startDirectoryScan(const TransferBatch& batch,
                             ProtocolPreference protoPref,
@@ -148,6 +160,7 @@ private:
     bool paused_ = false;
     std::atomic<bool> shuttingDown_{false};
     int inFlightCount_ = 0;
+    double completedBytes_ = 0.0;
 
     std::vector<TransferBatch> batches_;
     std::vector<TransferTask> tasks_;
