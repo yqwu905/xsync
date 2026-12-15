@@ -869,7 +869,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.12</h3>"
+            "<h3>xsync 1.0.13</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"

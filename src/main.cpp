@@ -132,7 +132,7 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1 && std::strcmp(argv[1], "--mcp") == 0) {
         QCoreApplication app(argc, argv);
-        app.setApplicationVersion(QStringLiteral("1.0.12"));
+        app.setApplicationVersion(QStringLiteral("1.0.13"));
 #ifdef Q_OS_WIN
         if (!joinBridgeJob()) {
             std::fputs("Start the matching xsync desktop before connecting the MCP client.\n", stderr);
@@ -147,7 +147,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("xsync"));
     app.setOrganizationName(QStringLiteral("xsync"));
-    app.setApplicationVersion(QStringLiteral("1.0.12"));
+    app.setApplicationVersion(QStringLiteral("1.0.13"));
 #ifdef Q_OS_WIN
     HANDLE bridgeJob = createBridgeJob();
 #endif
