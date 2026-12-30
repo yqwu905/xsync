@@ -217,6 +217,14 @@ uint64_t TransferManager::enqueueDirectoryBatch(TransferTask dirTask) {
     batch.destDir = dirTask.destDir;
     batch.itemName = dirTask.itemName.isEmpty() ? baseNameAnyPath(dirTask.sourcePath) : dirTask.itemName;
     batch.deleteSourceAfter = dirTask.deleteSourceAfter;
+    // Keep one recursive job so rsync can compare the entire tree in one session.
+    const bool canUseRsync = dirTask.protocolPreference == ProtocolPreference::Auto ||
+                             dirTask.protocolPreference == ProtocolPreference::Rsync;
+    batch.wholeDirectory = canUseRsync &&
+        (batch.sourceEndpoint.isLocal() != batch.destEndpoint.isLocal() ||
+         (batch.sourceEndpoint.isRemote() && batch.destEndpoint.isRemote() &&
+          dirTask.r2rPolicy != RemoteToRemotePolicy::RelayOnly &&
+          batch.itemName == baseNameAnyPath(batch.sourcePath)));
     batch.isScanning = true;
     batch.status = TransferStatus::Scanning;
     batch.statusMessage = QCoreApplication::translate("xsync", "Scanning directory...");
@@ -285,6 +293,8 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
             QFileInfo rootInfo(batch.sourcePath);
             if (!rootInfo.exists() || !rootInfo.isDir()) {
                 outcome.error = QStringLiteral("Source directory not found: %1").arg(batch.sourcePath);
+            } else if (batch.wholeDirectory) {
+                outcome.ok = true;
             } else {
                 const QDir baseDir(batch.sourcePath);
                 QDirIterator it(batch.sourcePath,
@@ -320,6 +330,10 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
             QString err;
             if (!srcClient.connectToHost(batch.sourceEndpoint.session, err, cancelFlag.get())) {
                 outcome.error = QStringLiteral("Scan connect failed: %1").arg(err);
+            } else if (batch.wholeDirectory) {
+                FileEntry root;
+                outcome.ok = srcClient.statPath(batch.sourcePath, root, outcome.error, cancelFlag.get()) && root.isDir;
+                if (!outcome.ok && outcome.error.isEmpty()) outcome.error = QStringLiteral("Source is not a directory");
             } else {
                 outcome.ok = scanRemoteDirTree(srcClient, batch.sourcePath, {}, outcome, *cancelFlag);
             }
@@ -490,6 +504,12 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                     return;
                 }
 
+                if (b.wholeDirectory) {
+                    ScannedFile root;
+                    root.sourcePath = b.sourcePath;
+                    root.itemName = b.itemName;
+                    sharedOutcome->files.push_back(std::move(root));
+                }
                 if (sharedOutcome->files.empty()) {
                     if (!b.backupPath.isEmpty()) {
                         finishFolderReplacement(b, false);
@@ -521,7 +541,9 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                     child.sourceEndpoint = b.sourceEndpoint;
                     child.destEndpoint = b.destEndpoint;
                     child.sourcePath = std::move(sf.sourcePath);
-                    if (sf.relParentDir.isEmpty()) {
+                    if (b.wholeDirectory) {
+                        child.destDir = b.destDir;
+                    } else if (sf.relParentDir.isEmpty()) {
                         child.destDir = dstRoot;
                     } else {
                         child.destDir = b.destEndpoint.isLocal()
@@ -530,7 +552,7 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                     }
                     child.itemName = std::move(sf.itemName);
                     child.relativePath = std::move(sf.relativePath);
-                    child.isDir = false;
+                    child.isDir = b.wholeDirectory;
                     child.deleteSourceAfter = false;  // Handled at batch completion only if 100% succeeded
                     child.totalBytes = sf.size;
                     child.protocolPreference = protoPref;
@@ -543,7 +565,10 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                     emit taskAdded(tasks_.back());
                 }
 
-                emit logMessage(QStringLiteral("[Folder #%1] Expanded '%2': %3 files (%4)")
+                if (b.wholeDirectory) {
+                    emit logMessage(QStringLiteral("[Folder #%1] Recursive transfer: %2").arg(b.id).arg(b.itemName));
+                } else {
+                    emit logMessage(QStringLiteral("[Folder #%1] Expanded '%2': %3 files (%4)")
                                     .arg(b.id)
                                     .arg(b.itemName)
                                     .arg(sharedOutcome->files.size())
@@ -552,6 +577,7 @@ void TransferManager::startDirectoryScan(const TransferBatch& batch,
                                         for (const auto& f : sharedOutcome->files) sum += f.size;
                                         return sum;
                                     }())));
+                }
 
                 recomputeBatchStats(batchId);
                 emit queueStatsChanged();
@@ -719,7 +745,12 @@ void TransferManager::publishWorkerUpdate(const TransferTask& task, const TaskPr
         b.speedBytesPerSec = b.activeFiles
                                  ? std::max(0.0, b.speedBytesPerSec - before.speed + task.speedBytesPerSec)
                                  : 0.0;
-        b.activeProtocol = task.activeProtocol;
+        if (b.wholeDirectory) b.protocolSelected = task.protocolSelected;
+        if (task.protocolSelected) {
+            b.activeProtocol = task.activeProtocol;
+            b.protocolSelected = true;
+        }
+        if (b.wholeDirectory) b.directoryStatus = task.statusMessage;
     }
 
     // A synchronous slot can pause a sibling (rebuilding these counters) or
@@ -785,6 +816,10 @@ void TransferManager::refreshBatchStatus(TransferBatch& b, bool allowSourceDelet
         if (!b.finishedAt.isValid()) b.finishedAt = QDateTime::currentDateTime();
     }
 
+    if (b.wholeDirectory) {
+        b.statusMessage = b.status == TransferStatus::Running ? b.directoryStatus : transferStatusToString(b.status);
+        if (b.status == TransferStatus::Failed) b.statusMessage = b.errorMessage;
+    }
     if (b.status == TransferStatus::Completed && !b.backupPath.isEmpty() &&
         !batchHadManualRemoval_.value(batchId, false)) {
         finishFolderReplacement(b, allowSourceDelete);
@@ -821,8 +856,11 @@ void TransferManager::refreshBatchStatus(TransferBatch& b, bool allowSourceDelet
 }
 
 void TransferManager::pauseTask(uint64_t taskId) {
+    pausedByQueue_.remove(taskId);
     if (runningControls_.contains(taskId)) {
-        const TaskControl& ctrl = runningControls_[taskId];
+        auto& ctrl = runningControls_[taskId];
+        if (ctrl.cancelFlag->load() && !ctrl.pauseFlag->load()) return;
+        ctrl.resumeOnStop = false;
         if (ctrl.pauseFlag) ctrl.pauseFlag->store(true, std::memory_order_relaxed);
         if (ctrl.cancelFlag) ctrl.cancelFlag->store(true, std::memory_order_relaxed);
     }
@@ -840,6 +878,12 @@ void TransferManager::pauseTask(uint64_t taskId) {
 }
 
 void TransferManager::resumeTask(uint64_t taskId) {
+    pausedByQueue_.remove(taskId);
+    auto ctrl = runningControls_.find(taskId);
+    if (ctrl != runningControls_.end() && ctrl->pauseFlag->load()) {
+        ctrl->resumeOnStop = true;
+        return;
+    }
     int idx = indexOfTask(taskId);
     if (idx < 0) return;
     TransferTask& t = tasks_[static_cast<size_t>(idx)];
@@ -858,6 +902,7 @@ void TransferManager::resumeTask(uint64_t taskId) {
 }
 
 void TransferManager::cancelTask(uint64_t taskId) {
+    pausedByQueue_.remove(taskId);
     if (runningControls_.contains(taskId)) {
         const TaskControl& ctrl = runningControls_[taskId];
         if (ctrl.pauseFlag) ctrl.pauseFlag->store(false, std::memory_order_relaxed);
@@ -882,6 +927,7 @@ void TransferManager::cancelTask(uint64_t taskId) {
 }
 
 void TransferManager::removeTask(uint64_t taskId) {
+    pausedByQueue_.remove(taskId);
     if (runningControls_.contains(taskId)) {
         const TaskControl& ctrl = runningControls_[taskId];
         if (ctrl.pauseFlag) ctrl.pauseFlag->store(false, std::memory_order_relaxed);
@@ -944,6 +990,8 @@ void TransferManager::retryTask(uint64_t taskId) {
 }
 
 void TransferManager::pauseBatch(uint64_t batchId) {
+    const auto* batch = findBatch(batchId);
+    if (!batch || isBatchTerminal(*batch)) return;
     batchPausedByUser_.insert(batchId, true);
     std::vector<uint64_t> ids;
     for (const TransferTask& t : tasks_) {
@@ -953,20 +1001,48 @@ void TransferManager::pauseBatch(uint64_t batchId) {
             ids.push_back(t.id);
         }
     }
-    for (uint64_t id : ids) pauseTask(id);
+    // Rebuild totals once, even when the folder contains thousands of files.
+    for (uint64_t id : ids) {
+        const int i = indexOfTask(id);
+        if (i < 0) continue;
+        auto& task = tasks_[static_cast<size_t>(i)];
+        if (task.status != TransferStatus::Queued) {
+            pauseTask(id);
+            continue;
+        }
+        task.status = TransferStatus::Paused;
+        task.statusMessage = transferStatusToString(task.status);
+        emit taskUpdated(task);
+    }
     recomputeBatchStats(batchId);
+    emit queueStatsChanged();
 }
 
 void TransferManager::resumeBatch(uint64_t batchId) {
     batchPausedByUser_.remove(batchId);
     std::vector<uint64_t> ids;
     for (const TransferTask& t : tasks_) {
-        if (t.batchId == batchId && t.status == TransferStatus::Paused) {
+        if (t.batchId == batchId && (t.status == TransferStatus::Paused || runningControls_.contains(t.id))) {
             ids.push_back(t.id);
         }
     }
-    for (uint64_t id : ids) resumeTask(id);
+    for (uint64_t id : ids) {
+        const int i = indexOfTask(id);
+        if (i < 0) continue;
+        auto& task = tasks_[static_cast<size_t>(i)];
+        if (task.status != TransferStatus::Paused) {
+            resumeTask(id);
+            continue;
+        }
+        pausedByQueue_.remove(id);
+        nextQueued_ = std::min(nextQueued_, static_cast<size_t>(i));
+        task.status = TransferStatus::Queued;
+        task.statusMessage = transferStatusToString(task.status);
+        emit taskUpdated(task);
+    }
     recomputeBatchStats(batchId);
+    emit queueStatsChanged();
+    scheduleNext();
 }
 
 void TransferManager::cancelBatch(uint64_t batchId) {
@@ -995,6 +1071,7 @@ void TransferManager::removeBatch(uint64_t batchId) {
     // Removing the parent row removes all of its children in every window.
     tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const TransferTask& task) {
         if (task.batchId != batchId) return false;
+        pausedByQueue_.remove(task.id);
         const auto ctrl = runningControls_.constFind(task.id);
         if (ctrl != runningControls_.cend()) {
             ctrl->pauseFlag->store(false, std::memory_order_relaxed);
@@ -1026,6 +1103,7 @@ void TransferManager::retryFailedInBatch(uint64_t batchId) {
 }
 
 void TransferManager::cancelAll() {
+    pausedByQueue_.clear();
     for (auto& sw : scanWorkers_) {
         if (sw.cancelFlag) sw.cancelFlag->store(true, std::memory_order_relaxed);
     }
@@ -1096,7 +1174,21 @@ void TransferManager::removeFinishedEntries(const QSet<uint64_t>& taskIds, const
 }
 
 void TransferManager::setPaused(bool paused) {
+    if (paused_ == paused) return;
     paused_ = paused;
+    if (paused) {
+        for (auto it = runningControls_.begin(); it != runningControls_.end(); ++it) {
+            if (it->cancelFlag->load() && !it->resumeOnStop) continue;
+            pausedByQueue_.insert(it.key());
+            it->resumeOnStop = false;
+            it->pauseFlag->store(true);
+            it->cancelFlag->store(true);
+        }
+    } else {
+        // Preserve manual pauses, including ones made before Pause All.
+        const auto ids = pausedByQueue_;
+        for (const auto id : ids) resumeTask(id);
+    }
     emit queueStatsChanged();
     if (!paused_) scheduleNext();
 }
@@ -1236,6 +1328,7 @@ void TransferManager::scheduleNext() {
 
         TransferTask& t = tasks_[nextQueued_++];
         const TaskProgress before(t);
+        t.protocolSelected = false;
         t.status = TransferStatus::Negotiating;
         t.statusMessage = QCoreApplication::translate("xsync", "Starting...");
         t.errorMessage.clear();
@@ -1303,7 +1396,6 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
 
         TransferTask& taskCopy = job.task;
         auto cancelFlag = job.ctrl.cancelFlag;
-        auto pauseFlag = job.ctrl.pauseFlag;
 
         TransferCallbacks cb;
         cb.getOrProbeCaps = [this, cancelFlag](const EndpointSpec& ep, SshClient* client) {
@@ -1329,7 +1421,8 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
                     TransferTask& t = tasks_[static_cast<size_t>(i)];
                     const TaskProgress before(t);
                     t.status = st;
-                    t.activeProtocol = proto;
+                    t.protocolSelected = st == TransferStatus::Running;
+                    if (t.protocolSelected) t.activeProtocol = proto;
                     t.statusMessage = msg;
                     publishWorkerUpdate(t, before);
                     emit queueStatsChanged();
@@ -1365,7 +1458,6 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
 
         QString err;
         const bool ok = TransferWorker::execute(taskCopy, *cancelFlag, cb, err, &sessionCache);
-        const bool paused = pauseFlag->load(std::memory_order_relaxed);
         const bool canceled = cancelFlag->load(std::memory_order_relaxed);
         // A canceled nonblocking operation can leave a pending protocol request.
         if (canceled) sessionCache.clear();
@@ -1377,8 +1469,10 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
 
         QMetaObject::invokeMethod(
             this,
-            [this, id = taskCopy.id, batchId, ok, paused, canceled, err, finalProto, targetPaneId]() {
-                runningControls_.remove(id);
+            [this, id = taskCopy.id, batchId, ok, canceled, err, finalProto, targetPaneId]() {
+                const auto ctrl = runningControls_.take(id);
+                const bool paused = ctrl.pauseFlag && ctrl.pauseFlag->load();
+                if (ok || !paused) pausedByQueue_.remove(id);
                 if (inFlightCount_ > 0) --inFlightCount_;
 
                 int i = indexOfTask(id);
@@ -1424,6 +1518,7 @@ void TransferManager::workerLoop(std::shared_ptr<std::atomic<bool>> exitedFlag) 
                                             .arg(t.relativePath.isEmpty() ? t.itemName : t.relativePath, err));
                     }
                     publishWorkerUpdate(t, before);
+                    if (!ok && paused && ctrl.resumeOnStop) resumeTask(id);
                 }
 
                 if (batchId == 0) {

@@ -159,7 +159,7 @@ MainWindow::MainWindow(SessionStore* sessionStore,
     }
 
     const EndpointCapabilities localCaps = ProtocolNegotiator::probeLocal();
-    appendLog(tr("xsync ready | Local capabilities: %1 | Strategy: automatic by file size | Drag&Drop & Ctrl+C/V enabled")
+    appendLog(tr("xsync ready | Local capabilities: %1 | Strategy: whole folders or individual files | Drag&Drop & Ctrl+C/V enabled")
                   .arg(localCaps.summaryBadge()));
 
     auto* ramTimer = new QTimer(this);
@@ -329,6 +329,15 @@ void MainWindow::setupMenus() {
     });
     transferMenu->addAction(QCoreApplication::translate("xsync", "Clear Completed History"), this, [this]() {
         if (transferMgr_) transferMgr_->clearFinished();
+    });
+
+    auto* compression = transferMenu->addAction(QCoreApplication::translate("xsync", "Compress rsync transfers"));
+    compression->setCheckable(true);
+    compression->setChecked(QSettings(QStringLiteral("xsync"), QStringLiteral("xsync"))
+                                .value(QStringLiteral("transfer/rsyncCompression"), false).toBool());
+    connect(compression, &QAction::toggled, this, [](bool checked) {
+        QSettings(QStringLiteral("xsync"), QStringLiteral("xsync"))
+            .setValue(QStringLiteral("transfer/rsyncCompression"), checked);
     });
 
     auto* bmMenu = menuBar()->addMenu(QCoreApplication::translate("xsync", "&Bookmarks"));
@@ -869,7 +878,7 @@ void MainWindow::showAboutDialog() {
         this,
         QCoreApplication::translate("xsync", "About xsync"),
         tr(
-            "<h3>xsync 1.0.13</h3>"
+            "<h3>xsync 1.0.14</h3>"
             "<p>Lightweight, leak-free native C++17 / Qt6 alternative to Xftp.</p>"
             "<ul>"
             "<li><b>Protocols:</b> Uses <b>SFTP</b> for small files and prefers <b>rsync</b> for large files when available.</li>"

@@ -7,7 +7,7 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 ## 核心特性 (Key Features)
 
 - **智能协议协商与自动降级**
-  - **本地 ↔ 远端**：自动探测两端能力，自动模式下，小于 32 MiB 且大小已知的文件优先用 SFTP 复用连接，较大的文件在双方支持时优先用 `rsync`（支持断点续传 `--partial`、增量同步、压缩、Windows cwRsync/MSYS2/WSL 路径自动转换与密码 `SSH_ASKPASS`），否则无缝降级至内置 `libssh2` SFTP，若远端禁用了 SFTP 子系统则进一步降级至原生 SCP。
+  - **本地 ↔ 远端**：自动探测两端能力，自动模式下，目录优先整批使用 rsync。独立传输的非空文件小于 32 MiB 时优先用 SFTP 复用连接，较大的文件在双方支持时优先用 `rsync`（支持断点续传 `--partial`、增量同步、压缩、Windows cwRsync/MSYS2/WSL 路径自动转换与密码 `SSH_ASKPASS`），否则无缝降级至内置 `libssh2` SFTP，若远端禁用了 SFTP 子系统则进一步降级至原生 SCP。
   - **远端 ↔ 远端 (Remote ↔ Remote)**：默认优先尝试**远端直连**（源服务器直接 `rsync` / `scp` 到目标服务器，走内网不绕本地），若网络不通或未配置互信免密，自动降级为**本地零落盘流式中转**（按文件大小分配 4–256 KiB 的应用层缓冲区，边读边写，无需临时文件）。
 - **彻底解决 Xftp 内存泄漏痛点**
   - 扁平 `std::vector<FileEntry>` 虚拟表格模型（无 `QStandardItem` 对象爆炸），离开大目录自动回收堆内存。
@@ -19,7 +19,8 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
   - **双栏多标签 + 多窗口传输**：左右任意一侧均可开多个标签（每个标签独立为本地或任意远端机器），`Ctrl+N` 随时开新独立窗口，共享机器配置与并发传输队列。
   - **注册远端机器 (Session Manager)**：分组管理、关键词搜索、一键导入 `~/.ssh/config`、支持密码（Windows DPAPI / Linux AES-256-GCM 加密落盘）、私钥（ED25519 / ECDSA / RSA）、SSH Agent、JumpHost 跳板机与实时协议探测测试。
   - **按机器独立的路径收藏夹 (`☆` / `★ ▾` / `Ctrl+D`)**：支持为每台远端机器与本地分别收藏常用路径，下拉一键直达，右键文件夹可快速收藏，支持收藏夹管理器编辑与排序。
-  - **Xftp 风格树形传输队列**：传输目录自动展开为「目录汇总行 + 逐文件子项」，实时显示完成/总文件数与出错数，支持单独暂停/恢复/删除/重试其中任意文件，双击或筛选 `Failed Only` 查看每个文件的完整错误信息。
+  - **目录传输**。自动或 rsync 优先模式下，本地与远端之间的每个目录作为一个任务传输。双方支持时只启动一次 rsync，保留增量比较，状态栏显示正在处理的文件。传输菜单中的“启用 rsync 传输压缩”默认关闭。连接探测期间协议列显示横线，实际回退原因见活动日志。
+  - **传输队列**。选中行后可以暂停、继续或从队列删除。整目录任务按目录操作，想逐个控制文件可以先选择 SFTP 或 SCP。全部暂停会中断正在传输的任务并停止调度，全部继续会保留先前单独暂停的任务。恢复时 rsync 重新比较目录并利用保留的部分文件，其他协议可能从头传输。
   - **直接拖拽 (Drag & Drop)**：支持从 Windows 资源管理器直接拖文件/文件夹到远端窗口上传，支持左右栏、跨标签和跨窗口拖拽。同一台本机，或通过相同 SSH 端口、账号和跳板访问的同一服务器内，拖拽会直接移动。跨服务器拖拽会复制。
   - **本地 `Ctrl+C` / `Ctrl+V`**：在 Windows 资源管理器中 `Ctrl+C` 复制文件/文件夹后，切到 `xsync` 任意远端窗口按 `Ctrl+V` 即可直接上传；也支持在 `xsync` 窗口之间 `Ctrl+C` / `Ctrl+X` / `Ctrl+V`（含远端到远端）。
 
@@ -70,9 +71,9 @@ A lightweight, leak-free native C++17 / Qt6 Widgets alternative to Xftp supporti
 ./scripts/build_linux.sh
 ```
 
-### 可选的 SFTP 回环测试
+### 可选的 SFTP 和 rsync 回环测试
 
-在运行本机 OpenSSH 服务的测试机上，设置 `XSYNC_TEST_SSH_PORT`、`XSYNC_TEST_SSH_USER` 和 `XSYNC_TEST_SSH_KEY`（测试私钥文件路径），再运行 `ctest --test-dir build -R test_transfer_local -V`。测试连接 `127.0.0.1`，要求 SSH 用户可访问同一临时目录。它会在复用的连接上校验空文件、小文件、跨缓冲区文件和 SFTP 中转的内容。未设置端口时自动跳过该用例。
+在运行本机 OpenSSH 服务的测试机上，设置 `XSYNC_TEST_SSH_PORT`、`XSYNC_TEST_SSH_USER` 和 `XSYNC_TEST_SSH_KEY`（测试私钥文件路径），再运行 `ctest --test-dir build -R test_transfer_local -V`。测试连接 `127.0.0.1`，要求 SSH 用户可访问同一临时目录。它会在复用的连接上校验空文件、小文件、跨缓冲区文件和 SFTP 中转的内容。未设置端口时自动跳过该用例。双方已安装 rsync 且 OpenSSH 可使用该密钥登录时，额外设置 `XSYNC_TEST_RSYNC=1` 可验证整目录上传、重复同步和下载。
 
 ## 同名文件夹传输
 

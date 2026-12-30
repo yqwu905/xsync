@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryFile>
+#include <QSettings>
 #include <QUuid>
 #include <algorithm>
 
@@ -245,6 +246,68 @@ bool runLocalToLocal(TransferTask& task,
 // ---------------------------------------------------------------------------
 // 2. Local <-> Remote via rsync subprocess
 // ---------------------------------------------------------------------------
+QString rsyncMode() {
+    const QSettings settings(QStringLiteral("xsync"), QStringLiteral("xsync"));
+    return settings.value(QStringLiteral("transfer/rsyncCompression"), false).toBool()
+               ? QStringLiteral("-az") : QStringLiteral("-a");
+}
+
+// rsync may split records across reads. Publish only the latest filename in a
+// burst so a large tree does not flood the GUI event queue.
+class RsyncOutput {
+public:
+    RsyncOutput(TransferTask& task, const TransferCallbacks& cb, ThrottledProgress& progress)
+        : task_(task), cb_(cb), progress_(progress), knownSize_(task.isDir ? 0 : task.totalBytes) {}
+
+    void read(const QByteArray& chunk, bool final = false) {
+        pending_ += chunk;
+        const auto end = final ? pending_.size() : std::max(pending_.lastIndexOf('\n'), pending_.lastIndexOf('\r')) + 1;
+        if (!end && !final) {
+            if (pending_.size() > 65536) pending_ = pending_.right(8192);
+            return;
+        }
+        const auto text = QString::fromUtf8(pending_.left(end));
+        pending_.remove(0, end);
+        const auto prefix = QStringLiteral("xsync-file=");
+        // A burst may end with directory metadata, e.g. an empty subfolder.
+        auto cursor = text.size();
+        while (cursor > 0) {
+            const auto marker = text.lastIndexOf(prefix, cursor - 1);
+            if (marker < 0) break;
+            cursor = marker;
+            if (marker && text[marker - 1] != '\n' && text[marker - 1] != '\r') continue;
+            const auto start = marker + prefix.size();
+            auto stop = start;
+            while (stop < text.size() && text[stop] != '\n' && text[stop] != '\r') ++stop;
+            if (stop > start && text[stop - 1] != '/') {
+                filename_ = text.mid(start, stop - start);
+                break;
+            }
+        }
+        if (!filename_.isEmpty() && cb_.onState && (!timer_.isValid() || timer_.elapsed() >= 150 || final)) {
+            cb_.onState(TransferStatus::Running, task_.activeProtocol, QStringLiteral("rsync · ") + filename_);
+            filename_.clear();
+            timer_.start();
+        }
+        const auto parsed = ShellUtils::parseRsyncProgress2(text);
+        if (!parsed) return;
+        const auto bytes = parsed->bytesTransferred;
+        auto total = knownSize_;
+        if (!total && parsed->percent > 0) total = bytes * 100 / parsed->percent;
+        task_.totalBytes = std::max(total, bytes);
+        progress_.update(bytes, total, false, parsed->speedBytesPerSec);
+    }
+
+private:
+    TransferTask& task_;
+    const TransferCallbacks& cb_;
+    ThrottledProgress& progress_;
+    uint64_t knownSize_;
+    QByteArray pending_;
+    QString filename_;
+    QElapsedTimer timer_;
+};
+
 bool runLocalRemoteRsync(TransferTask& task,
                          const EndpointCapabilities& localCaps,
                          const std::atomic<bool>& cancelFlag,
@@ -323,23 +386,31 @@ bool runLocalRemoteRsync(TransferTask& task,
     if (localCaps.rsyncFlavor == RsyncFlavor::Wsl) {
         rsyncArgs << QStringLiteral("--") << QStringLiteral("rsync");
     }
-    rsyncArgs << QStringLiteral("-az")
+    rsyncArgs << rsyncMode()
               << QStringLiteral("--partial")
               << QStringLiteral("--info=progress2")
               << QStringLiteral("-s")
               << QStringLiteral("-e") << sshParts.join(QLatin1Char(' '));
 
+    if (task.isDir) rsyncArgs << QStringLiteral("--out-format=xsync-file=%n");
+    rsyncArgs << QStringLiteral("--");
     const QString remoteUserHost = QStringLiteral("%1@%2").arg(remote.username, remote.host);
     if (isUpload) {
         QString localSrc = ShellUtils::toRsyncLocalPath(task.sourcePath, localCaps.rsyncFlavor);
         QString remoteDst = QStringLiteral("%1:%2/")
                                 .arg(remoteUserHost, normalizeRemotePath(task.destDir));
+        if (task.isDir) {
+            if (!localSrc.endsWith('/')) localSrc += '/';
+            remoteDst = remoteUserHost + ':' + joinRemotePath(task.destDir, task.itemName) + '/';
+        }
         rsyncArgs << localSrc << remoteDst;
     } else {
         QString remoteSrc = QStringLiteral("%1:%2")
                                 .arg(remoteUserHost, normalizeRemotePath(task.sourcePath));
-        QDir().mkpath(task.destDir);
-        QString localDst = ShellUtils::toRsyncLocalPath(task.destDir, localCaps.rsyncFlavor);
+        if (task.isDir && !remoteSrc.endsWith('/')) remoteSrc += '/';
+        const QString target = task.isDir ? LocalFileSystem::joinPath(task.destDir, task.itemName) : task.destDir;
+        QDir().mkpath(target);
+        QString localDst = ShellUtils::toRsyncLocalPath(target, localCaps.rsyncFlavor);
         if (!localDst.endsWith(QLatin1Char('/'))) localDst.append(QLatin1Char('/'));
         rsyncArgs << remoteSrc << localDst;
     }
@@ -363,7 +434,8 @@ bool runLocalRemoteRsync(TransferTask& task,
     }
 
     QString stderrAccum;
-    uint64_t knownTotal = isUpload ? computeLocalSize(QFileInfo(task.sourcePath), cancelFlag) : task.totalBytes;
+    if (isUpload && !task.isDir) task.totalBytes = computeLocalSize(QFileInfo(task.sourcePath), cancelFlag);
+    RsyncOutput output(task, cb, prog);
 
     while (proc.state() != QProcess::NotRunning) {
         if (cancelFlag.load(std::memory_order_relaxed)) {
@@ -376,18 +448,7 @@ bool runLocalRemoteRsync(TransferTask& task,
             return false;
         }
         proc.waitForReadyRead(100);
-        const QByteArray outChunk = proc.readAllStandardOutput();
-        if (!outChunk.isEmpty()) {
-            const auto parsed = ShellUtils::parseRsyncProgress2(QString::fromUtf8(outChunk));
-            if (parsed.has_value()) {
-                uint64_t tot = knownTotal;
-                if (tot == 0 && parsed->percent > 0) {
-                    tot = (parsed->bytesTransferred * 100) / static_cast<uint64_t>(parsed->percent);
-                }
-                prog.update(parsed->bytesTransferred, std::max(tot, parsed->bytesTransferred),
-                            false, parsed->speedBytesPerSec);
-            }
-        }
+        output.read(proc.readAllStandardOutput());
         const QByteArray errChunk = proc.readAllStandardError();
         if (!errChunk.isEmpty() && stderrAccum.size() < 8192) {
             stderrAccum.append(QString::fromUtf8(errChunk));
@@ -395,21 +456,14 @@ bool runLocalRemoteRsync(TransferTask& task,
     }
 
     // Drain remaining output
-    const QByteArray tailOut = proc.readAllStandardOutput();
-    if (!tailOut.isEmpty()) {
-        const auto parsed = ShellUtils::parseRsyncProgress2(QString::fromUtf8(tailOut));
-        if (parsed.has_value()) {
-            prog.update(parsed->bytesTransferred, std::max(knownTotal, parsed->bytesTransferred),
-                        true, parsed->speedBytesPerSec);
-        }
-    }
+    output.read(proc.readAllStandardOutput(), true);
     const QByteArray tailErr = proc.readAllStandardError();
     if (!tailErr.isEmpty() && stderrAccum.size() < 8192) {
         stderrAccum.append(QString::fromUtf8(tailErr));
     }
 
     if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
-        prog.update(knownTotal, knownTotal, true);
+        prog.update(task.totalBytes, task.totalBytes, true);
         return true;
     }
 
@@ -563,8 +617,8 @@ bool runRemoteDirect(TransferTask& task,
         const QString sshOpt = QStringLiteral(
             "ssh -p %1 -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new")
                                    .arg(dst.port);
-        cmd = QStringLiteral("rsync -az --partial --info=progress2 -s -e %1 %2 %3")
-                  .arg(ShellUtils::shellQuotePosix(sshOpt),
+        cmd = QStringLiteral("rsync %1 --partial --info=progress2 --out-format=xsync-file=%n -s -e %2 -- %3 %4")
+                  .arg(rsyncMode(), ShellUtils::shellQuotePosix(sshOpt),
                        srcPathQ,
                        ShellUtils::shellQuotePosix(dstTargetSpec));
     } else {
@@ -581,22 +635,14 @@ bool runRemoteDirect(TransferTask& task,
                           src.displayAddress(), dst.displayAddress()));
     }
 
+    RsyncOutput output(task, cb, prog);
     ExecResult r = srcClient.execCommand(
         cmd, &cancelFlag, /*timeoutMs=*/0,
-        [&](const QString& chunk, bool /*isStderr*/) {
-            if (useRsync) {
-                const auto parsed = ShellUtils::parseRsyncProgress2(chunk);
-                if (parsed.has_value()) {
-                    uint64_t tot = task.totalBytes;
-                    if (tot == 0 && parsed->percent > 0) {
-                        tot = (parsed->bytesTransferred * 100) / static_cast<uint64_t>(parsed->percent);
-                    }
-                    prog.update(parsed->bytesTransferred, std::max(tot, parsed->bytesTransferred),
-                                false, parsed->speedBytesPerSec);
-                }
-            }
+        [&](const QString& chunk, bool isStderr) {
+            if (useRsync && !isStderr) output.read(chunk.toUtf8());
         },
         src.forwardAgent);
+    if (useRsync) output.read({}, true);
 
     if (r.ok && r.exitCode == 0) {
         prog.update(task.totalBytes, task.totalBytes, true);

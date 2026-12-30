@@ -54,6 +54,11 @@ public:
 
     void setPaused(bool paused);
     bool isPaused() const { return paused_; }
+    bool isBatchPaused(uint64_t id) const { return batchPausedByUser_.contains(id); }
+    bool isPausing(uint64_t id) const {
+        const auto it = runningControls_.constFind(id);
+        return it != runningControls_.cend() && it->pauseFlag->load() && !it->resumeOnStop;
+    }
 
     void setMaxConcurrent(int n);
     int maxConcurrent() const { return maxConcurrent_; }
@@ -110,6 +115,7 @@ private:
     struct TaskControl {
         std::shared_ptr<std::atomic<bool>> cancelFlag;
         std::shared_ptr<std::atomic<bool>> pauseFlag;
+        bool resumeOnStop = false;  // Only touched by the manager thread.
     };
 
     struct DispatchedJob {
@@ -158,6 +164,7 @@ private:
     int maxConcurrent_ = 3;
     int maxHistory_ = kMaxFinishedTransferHistory;
     bool paused_ = false;
+    QSet<uint64_t> pausedByQueue_;
     std::atomic<bool> shuttingDown_{false};
     int inFlightCount_ = 0;
     double completedBytes_ = 0.0;

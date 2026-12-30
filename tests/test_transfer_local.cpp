@@ -12,6 +12,8 @@
 #include <QFile>
 #include <QMimeData>
 #include <QSignalSpy>
+#include <QPushButton>
+#include <QTreeView>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QtTest/QtTest>
@@ -21,6 +23,150 @@ using namespace xsync;
 class TestTransferLocal : public QObject {
     Q_OBJECT
 private slots:
+    void testQueueToolbarClicks() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QFile file(temp.filePath("source"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.resize(1024 * 1024));
+        file.close();
+        TransferManager manager;
+        manager.setPaused(true);
+        TransferQueueWidget panel(&manager);
+        panel.resize(1200, 320);
+        panel.show();
+        auto* tree = panel.findChild<QTreeView*>();
+        auto* pause = panel.findChild<QPushButton*>("pauseSelectedBtn");
+        auto* resume = panel.findChild<QPushButton*>("resumeSelectedBtn");
+        auto* remove = panel.findChild<QPushButton*>("removeSelectedBtn");
+        auto* all = panel.findChild<QPushButton*>("pauseAllBtn");
+        QVERIFY(tree && pause && resume && remove && all);
+        TransferTask task;
+        task.sourceEndpoint = task.destEndpoint = EndpointSpec::local();
+        task.sourcePath = file.fileName();
+        task.destDir = temp.filePath("out");
+        QVERIFY(QDir().mkpath(task.destDir));
+        const auto first = manager.enqueueTask(task);
+        const auto second = manager.enqueueTask(task);
+        const auto click = [](QWidget* button) { QTest::mouseClick(button, Qt::LeftButton); };
+        QTRY_VERIFY(tree->visualRect(tree->model()->index(0, 1)).isValid());
+        QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          tree->visualRect(tree->model()->index(0, 1)).center());
+        QVERIFY(pause->isEnabled());
+        click(pause);
+        QCOMPARE(manager.findTask(first)->status, TransferStatus::Paused);
+        QCOMPARE(manager.findTask(second)->status, TransferStatus::Queued);
+        QVERIFY(resume->isEnabled());
+        click(resume);
+        QCOMPARE(manager.findTask(first)->status, TransferStatus::Queued);
+        click(remove);
+        QVERIFY(!manager.findTask(first));
+        QVERIFY(manager.findTask(second));
+        panel.selectTransfer(false, second);
+        click(all);
+        QVERIFY(!manager.isPaused());
+        click(all);
+        QVERIFY(manager.isPaused());
+        QTRY_COMPARE(manager.findTask(second)->status, TransferStatus::Paused);
+        click(all);
+        QTRY_COMPARE(manager.findTask(second)->status, TransferStatus::Completed);
+        QVERIFY(!pause->isEnabled());
+        click(remove);
+        QVERIFY(manager.tasks().empty());
+
+        click(all);
+        task.isDir = true;
+        task.sourcePath = temp.filePath("folder");
+        QVERIFY(QDir().mkpath(task.sourcePath));
+        QVERIFY(file.copy(task.sourcePath + "/item"));
+        const auto folder = manager.enqueueTask(task);
+        QTRY_COMPARE(manager.findBatch(folder)->status, TransferStatus::Queued);
+        panel.selectTransfer(true, folder);
+        click(pause);
+        QCOMPARE(manager.findBatch(folder)->status, TransferStatus::Paused);
+        click(all);
+        QCOMPARE(manager.findBatch(folder)->status, TransferStatus::Paused);
+        click(resume);
+        click(pause);
+        click(resume);
+        QTRY_COMPARE(manager.findBatch(folder)->status, TransferStatus::Completed);
+        click(remove);
+        QVERIFY(!manager.findBatch(folder));
+        QVERIFY(manager.tasks().empty());
+    }
+
+    void testRecursiveRsyncLoopback() {
+        if (!qEnvironmentVariableIsSet("XSYNC_TEST_RSYNC"))
+            QSKIP("Set XSYNC_TEST_RSYNC and loopback SSH settings for directory rsync");
+        SshGlobalInit init;
+        SessionProfile profile;
+        profile.host = QStringLiteral("127.0.0.1");
+        profile.port = qEnvironmentVariable("XSYNC_TEST_SSH_PORT").toUShort();
+        profile.username = qEnvironmentVariable("XSYNC_TEST_SSH_USER");
+        profile.authType = AuthType::PrivateKey;
+        profile.privateKeyPath = qEnvironmentVariable("XSYNC_TEST_SSH_KEY");
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto src = temp.filePath("source tree");
+        QVERIFY(QDir().mkpath(src + "/nested/empty"));
+        for (int n = 0; n < 20; ++n) {
+            QFile file(src + "/nested/file " + QString::number(n));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write("data"), 4);
+        }
+        TransferManager manager;
+        QSignalSpy log(&manager, &TransferManager::logMessage);
+        TransferTask task;
+        task.sourceEndpoint = EndpointSpec::local();
+        task.destEndpoint = EndpointSpec::remote(profile);
+        task.sourcePath = src;
+        task.destDir = temp.filePath("upload");
+        task.itemName = "renamed folder";
+        task.isDir = true;
+        bool sawFile = false;
+        connect(&manager, &TransferManager::batchUpdated, this, [&](const TransferBatch& b) {
+            if (b.statusMessage.contains("nested/file ")) sawFile = true;
+        });
+        for (int pass = 0; pass < 3; ++pass) {
+            if (pass == 2) {
+                std::swap(task.sourceEndpoint, task.destEndpoint);
+                task.sourcePath = task.destDir + "/" + task.itemName;
+                task.destDir = temp.filePath("download");
+            }
+            log.clear();
+            const auto id = manager.enqueueTask(task);
+            QTRY_VERIFY_WITH_TIMEOUT(manager.findBatch(id)->finishedAt.isValid(), 15000);
+            QStringList lines;
+            for (const auto& entry : log) lines << entry.first().toString();
+            const auto* batch = manager.findBatch(id);
+            QVERIFY2(batch->status == TransferStatus::Completed && batch->activeProtocol == TransferProtocol::Rsync,
+                     qPrintable(lines.join('\n')));
+            QCOMPARE(lines.filter("Launching rsync").size(), 1);
+            QCOMPARE(manager.tasksInBatch(id).size(), size_t(1));
+            const auto dest = task.destDir + "/" + task.itemName;
+            QVERIFY(QFileInfo(dest + "/nested/empty").isDir());
+            QFile file(dest + "/nested/file 19");
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), QByteArray("data"));
+            if (pass == 1) QCOMPARE(batch->transferredBytes, uint64_t(0));
+        }
+        QVERIFY(sawFile);
+
+        auto caps = manager.cachedCapabilities(EndpointSpec::local());
+        caps.rsyncPath = temp.filePath("missing-rsync");
+        manager.cacheCapabilities(EndpointSpec::local(), caps);
+        task.destDir = temp.filePath("fallback");
+        log.clear();
+        const auto id = manager.enqueueTask(task);
+        QTRY_VERIFY_WITH_TIMEOUT(manager.findBatch(id)->finishedAt.isValid(), 15000);
+        QCOMPARE(manager.findBatch(id)->status, TransferStatus::Completed);
+        QCOMPARE(manager.findBatch(id)->activeProtocol, TransferProtocol::Sftp);
+        QVERIFY(QFileInfo::exists(task.destDir + "/renamed folder/nested/file 19"));
+        QStringList lines;
+        for (const auto& entry : log) lines << entry.first().toString();
+        QCOMPARE(lines.filter("degrading to SFTP").size(), 1);
+    }
+
     void testFolderConflictChoices() {
         QTemporaryDir temp;
         QVERIFY(temp.isValid());

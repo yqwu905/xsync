@@ -225,6 +225,7 @@ struct TransferTask {
     int progressPercent = 0;
     ProtocolPreference protocolPreference = ProtocolPreference::Auto;
     RemoteToRemotePolicy r2rPolicy = RemoteToRemotePolicy::DirectThenRelay;
+    bool protocolSelected = false;
     TransferProtocol activeProtocol = TransferProtocol::Sftp;
     TransferStatus status = TransferStatus::Queued;
     QString statusMessage;
@@ -245,6 +246,8 @@ struct TransferBatch {
     QString itemName;
     QString backupPath;
     bool deleteSourceAfter = false;
+    bool wholeDirectory = false;
+    QString directoryStatus;
     bool isScanning = true;
     bool isCleaningBackup = false;
     int totalFiles = 0;
@@ -257,6 +260,7 @@ struct TransferBatch {
     uint64_t transferredBytes = 0;
     double speedBytesPerSec = 0.0;
     int progressPercent = 0;
+    bool protocolSelected = false;
     TransferProtocol activeProtocol = TransferProtocol::Sftp;
     TransferStatus status = TransferStatus::Scanning;
     QString statusMessage;

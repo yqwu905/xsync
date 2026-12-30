@@ -190,6 +190,7 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
                     return b->itemName;
                 case ColFiles:
                     if (b->isScanning) return QCoreApplication::translate("xsync", "Scanning...");
+                    if (b->wholeDirectory) return QStringLiteral("—");
                     if (b->failedFiles > 0) {
                         return QCoreApplication::translate("xsync", "%1 / %2 (%3 err)")
                             .arg(b->completedFiles).arg(b->totalFiles).arg(b->failedFiles);
@@ -198,7 +199,7 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
                 case ColRoute:
                     return QStringLiteral("%1 → %2").arg(b->sourceEndpoint.label(), b->destEndpoint.label());
                 case ColProtocol:
-                    return b->isScanning ? QStringLiteral("...") : protocolToString(b->activeProtocol);
+                    return !b->protocolSelected ? QStringLiteral("—") : protocolToString(b->activeProtocol);
                 case ColProgress:
                     return QStringLiteral("%1%").arg(b->progressPercent);
                 case ColSize:
@@ -226,6 +227,7 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
                                    b->destEndpoint.label(), b->destDir)
                               .arg(b->completedFiles).arg(b->totalFiles)
                               .arg(b->failedFiles).arg(b->pausedFiles);
+            if (b->wholeDirectory) tip = b->sourcePath + QStringLiteral(" → ") + b->destDir + '\n' + b->statusMessage;
             if (!b->errorMessage.isEmpty()) {
                 tip += QCoreApplication::translate("xsync", "\nFirst error: %1").arg(b->errorMessage);
             }
@@ -242,6 +244,7 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
         if (role == RoleErrorText) return t->errorMessage;
 
         if (role == Qt::DecorationRole && index.column() == ColItem) {
+            if (t->isDir) return IconCache::folderIcon();
             FileEntry tmp;
             tmp.name = t->itemName;
             return IconCache::iconForEntry(tmp);
@@ -258,11 +261,12 @@ QVariant TransferQueueModel::data(const QModelIndex& index, int role) const {
                 case ColItem:
                     return t->relativePath.isEmpty() ? t->itemName : t->relativePath;
                 case ColFiles:
+                    if (t->isDir) return QStringLiteral("—");
                     return t->status == TransferStatus::Failed ? QCoreApplication::translate("xsync", "1 (err)") : QStringLiteral("1");
                 case ColRoute:
                     return QStringLiteral("%1 → %2").arg(t->sourceEndpoint.label(), t->destEndpoint.label());
                 case ColProtocol:
-                    return protocolToString(t->activeProtocol);
+                    return t->protocolSelected ? protocolToString(t->activeProtocol) : QStringLiteral("—");
                 case ColProgress:
                     return QStringLiteral("%1%").arg(t->progressPercent);
                 case ColSize:
@@ -568,14 +572,25 @@ TransferQueueWidget::TransferQueueWidget(TransferManager* manager, QWidget* pare
     pauseAllBtn_->setMinimumWidth(108);
     connect(pauseAllBtn_, &QPushButton::clicked, this, [this]() {
         if (!manager_) return;
-        const bool next = !manager_->isPaused();
-        manager_->setPaused(next);
+        manager_->setPaused(!manager_->isPaused());
+    });
+    const auto syncPauseButton = [this]() {
+        if (!manager_) return;
+        const bool next = manager_->isPaused();
+        if (pauseAllBtn_->property("active").isValid() && pauseAllBtn_->property("active").toBool() == next) return;
         pauseAllBtn_->setText(next ? QCoreApplication::translate("xsync", "Resume All") : QCoreApplication::translate("xsync", "Pause All"));
         pauseAllBtn_->setProperty("active", next);
         pauseAllBtn_->style()->unpolish(pauseAllBtn_);
         pauseAllBtn_->style()->polish(pauseAllBtn_);
         pauseAllBtn_->update();
-    });
+    };
+    if (manager_) connect(manager_, &TransferManager::queueStatsChanged, this, syncPauseButton);
+    syncPauseButton();
+    pauseSelBtn_->setObjectName(QStringLiteral("pauseSelectedBtn"));
+    resumeSelBtn_->setObjectName(QStringLiteral("resumeSelectedBtn"));
+    removeSelBtn_->setObjectName(QStringLiteral("removeSelectedBtn"));
+    for (auto* button : {pauseSelBtn_, resumeSelBtn_, removeSelBtn_, pauseAllBtn_})
+        button->setFocusPolicy(Qt::TabFocus);
 
     filterCombo_ = new QComboBox(this);
     filterCombo_->setObjectName(QStringLiteral("queueFilterCombo"));
@@ -654,6 +669,9 @@ TransferQueueWidget::TransferQueueWidget(TransferManager* manager, QWidget* pare
     connect(view_, &QTreeView::doubleClicked, this, &TransferQueueWidget::showErrorDetails);
     connect(view_->selectionModel(), &QItemSelectionModel::selectionChanged,
             this, &TransferQueueWidget::updateButtonStates);
+    connect(proxy_, &QAbstractItemModel::dataChanged, this, [this](const QModelIndex& first) {
+        if (view_->selectionModel()->isSelected(first)) updateButtonStates();
+    });
     connect(proxy_, &QAbstractItemModel::rowsRemoved, this, &TransferQueueWidget::updateButtonStates);
     connect(proxy_, &QAbstractItemModel::modelReset, this, &TransferQueueWidget::updateButtonStates);
 
@@ -677,7 +695,7 @@ void TransferQueueWidget::selectTransfer(bool batch, uint64_t id) {
         const auto index = proxy_->index(row, TransferQueueModel::ColItem);
         if (index.data(TransferQueueModel::RoleIsBatch).toBool() != batch ||
             index.data(TransferQueueModel::RoleItemId).toULongLong() != id) continue;
-        view_->setCurrentIndex(index);
+        view_->selectionModel()->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         view_->scrollTo(index);
         break;
     }
@@ -693,11 +711,29 @@ void TransferQueueWidget::changeEvent(QEvent* event) {
 }
 
 void TransferQueueWidget::updateButtonStates() {
-    const bool hasSel = view_ && view_->selectionModel() &&
-                        !view_->selectionModel()->selectedRows().isEmpty();
-    if (pauseSelBtn_) pauseSelBtn_->setEnabled(hasSel);
-    if (resumeSelBtn_) resumeSelBtn_->setEnabled(hasSel);
-    if (removeSelBtn_) removeSelBtn_->setEnabled(hasSel);
+    const auto sel = collectSelection();
+    bool canPause = false;
+    bool canResume = false;
+    const auto check = [&](TransferStatus status) {
+        canPause |= status == TransferStatus::Queued || status == TransferStatus::Running ||
+                    status == TransferStatus::Negotiating || status == TransferStatus::Scanning;
+        canResume |= status == TransferStatus::Paused;
+    };
+    if (manager_) {
+        for (const auto id : sel.taskIds) {
+            if (const auto* task = manager_->findTask(id)) check(task->status);
+            canResume |= manager_->isPausing(id);
+        }
+        for (const auto id : sel.batchIds) {
+            if (const auto* batch = manager_->findBatch(id)) {
+                check(batch->status);
+                canResume |= batch->pausedFiles > 0 || manager_->isBatchPaused(id);
+            }
+        }
+    }
+    pauseSelBtn_->setEnabled(canPause);
+    resumeSelBtn_->setEnabled(canResume);
+    removeSelBtn_->setEnabled(!sel.taskIds.empty() || !sel.batchIds.empty());
 }
 
 TransferQueueWidget::SelectionSet TransferQueueWidget::collectSelection() const {
@@ -706,7 +742,9 @@ TransferQueueWidget::SelectionSet TransferQueueWidget::collectSelection() const 
 
     QSet<uint64_t> seenBatches;
     QSet<uint64_t> seenTasks;
-    for (const QModelIndex& proxyIdx : view_->selectionModel()->selectedRows()) {
+    // Some platforms select only the current cell when focus moves to the
+    // toolbar. Use actual selected indexes, never an unselected current row.
+    for (const QModelIndex& proxyIdx : view_->selectionModel()->selectedIndexes()) {
         const QModelIndex srcIdx = proxy_->mapToSource(proxyIdx);
         if (!srcIdx.isValid()) continue;
         if (model_->isBatchIndex(srcIdx)) {
@@ -731,6 +769,7 @@ void TransferQueueWidget::pauseSelected() {
     const auto sel = collectSelection();
     for (uint64_t bid : sel.batchIds) manager_->pauseBatch(bid);
     for (uint64_t tid : sel.taskIds) manager_->pauseTask(tid);
+    updateButtonStates();
 }
 
 void TransferQueueWidget::resumeSelected() {
@@ -738,6 +777,7 @@ void TransferQueueWidget::resumeSelected() {
     const auto sel = collectSelection();
     for (uint64_t bid : sel.batchIds) manager_->resumeBatch(bid);
     for (uint64_t tid : sel.taskIds) manager_->resumeTask(tid);
+    updateButtonStates();
 }
 
 void TransferQueueWidget::cancelSelected() {
